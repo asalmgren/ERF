@@ -556,32 +556,25 @@ ERF::init_stuff (int lev, const BoxArray& ba, const DistributionMapping& dm,
         SurfaceDataInterpolation(lev, t_new[0], z_phys_nd, regrid_forces_file_read);
     }
 
-#ifdef ERF_USE_WW3_COUPLING
-    // create a new BoxArray and DistributionMapping for a MultiFab with 1 box
-    BoxArray ba_onegrid(geom[lev].Domain());
-    BoxList bl2d_onegrid = ba_onegrid.boxList();
-    for (auto& b : bl2d_onegrid) { b.setRange(2,b.smallEnd(2)); }
-    BoxArray ba2d_onegrid(std::move(bl2d_onegrid));
-    Vector<int> pmap;
-    pmap.resize(1);
-    pmap[0]=0;
-    DistributionMapping dm_onegrid(ba2d_onegrid);
-    dm_onegrid.define(pmap);
+    // Wave height and wavelength for erf.most.roughness_type_sea = wave_coupled, filled
+    //    at level 0 by a driver (EnableDriverWaveCoupling)
+    const bool make_wave_fields = m_driver_supplies_waves && lev == 0;
+    if (make_wave_fields) {
+        auto Hwave_new = std::make_unique<MultiFab>(ba2d[lev],dm,1,IntVect(3,3,0));
+        auto Lwave_new = std::make_unique<MultiFab>(ba2d[lev],dm,1,IntVect(3,3,0));
+        Hwave_new->setVal(0.);
+        Lwave_new->setVal(0.);
+        // A remade level keeps the values of the last exchange until the next one
+        if (Hwave[lev] && Lwave[lev]) {
+            Hwave_new->ParallelCopy(*Hwave[lev]);
+            Lwave_new->ParallelCopy(*Lwave[lev]);
+            Hwave_new->FillBoundary(geom[lev].periodicity());
+            Lwave_new->FillBoundary(geom[lev].periodicity());
+        }
+        Hwave[lev] = std::move(Hwave_new);
+        Lwave[lev] = std::move(Lwave_new);
+    }
 
-    Hwave_onegrid[lev] = std::make_unique<MultiFab>(ba2d_onegrid,dm_onegrid,1,IntVect(1,1,0));
-    Lwave_onegrid[lev] = std::make_unique<MultiFab>(ba2d_onegrid,dm_onegrid,1,IntVect(1,1,0));
-
-    BoxList bl2d_wave = ba.boxList();
-    for (auto& b : bl2d_wave) { b.setRange(2,b.smallEnd(2)); }
-    BoxArray ba2d_wave(std::move(bl2d_wave));
-
-    Hwave[lev] = std::make_unique<MultiFab>(ba2d_wave,dm,1,IntVect(3,3,0));
-    Lwave[lev] = std::make_unique<MultiFab>(ba2d_wave,dm,1,IntVect(3,3,0));
-
-    std::cout<<ba_onegrid<<std::endl;
-    std::cout<<ba2d_onegrid<<std::endl;
-    std::cout<<dm_onegrid<<std::endl;
-#endif
 
 
     //*********************************************************
@@ -1332,6 +1325,9 @@ ERF::update_terrain_arrays (int lev)
         make_J(geom[lev],*z_phys_nd[lev],*detJ_cc[lev]);
         make_areas(geom[lev],*z_phys_nd[lev],*ax[lev],*ay[lev],*az[lev]);
         make_zcc(geom[lev],*z_phys_nd[lev],*z_phys_cc[lev]);
+        if (metrics_from_finest(lev)) {
+            make_metrics_from_finest(lev);
+        }
     } else { // MeshType::ConstantDz
         if (SolverChoice::terrain_type == TerrainType::EB) {
             const auto& ebfact = *eb[lev]->get_const_factory();
@@ -1340,6 +1336,123 @@ ERF::update_terrain_arrays (int lev)
         }
     }
     update_zsfc_nd(lev);
+}
+
+/**
+ * Whether the volumes (detJ_cc) and the x- and y-face areas (ax, ay) of level lev are built by
+ * averaging the mesh of the finest level the run allows, rather than from lev's own nodes.
+ * That needs a terrain surface that can be evaluated at the finest resolution everywhere, which
+ * the problem's terrain (a function or a terrain file) is, and a fine mesh that depends only on
+ * its columns, which is the case for erf.terrain_smoothing = 0 (BTF) only.
+ *
+ * @param[in] lev level of refinement
+ */
+bool
+ERF::metrics_from_finest (int lev)
+{
+    if (lev >= max_level) { return false; }
+    if (solverChoice.terrain_type != TerrainType::StaticFittedMesh) { return false; }
+    if (SolverChoice::mesh_type != MeshType::VariableDz) { return false; }
+    if (solverChoice.init_type == InitType::WRFInput ||
+        solverChoice.init_type == InitType::Metgrid) { return false; }
+    if (!prob->terrain_is_specified()) { return false; }
+
+    // With STF or Sullivan TF a fine level is built from the coarse mesh, either interpolated
+    // (which already averages to the coarse metrics) or transformed with a correction that
+    // decays over the height of the fine grids, so that it depends on where they are
+    ParmParse pp("erf");
+    int terrain_smoothing = 0;
+    pp.query("terrain_smoothing", terrain_smoothing);
+    if (terrain_smoothing != 0) { return false; }
+
+    return true;
+}
+
+/**
+ * Overwrite detJ_cc[lev], ax[lev] and ay[lev] with the average of the metrics of the mesh at
+ * max_level resolution over lev's boxes.  That mesh is built one level at a time with
+ * build_zphys_nd, starting from z_phys_nd[lev], exactly as the finer levels themselves are
+ * built, so:
+ *   - a finer level that exists averages to these metrics bit for bit, which makes the volumes
+ *     and the coarse/fine face areas consistent, and
+ *   - these metrics depend only on lev's own nodes, not on where the finer levels are, so a
+ *     regrid does not change the volume of any cell of lev.
+ * The averages are taken one level at a time for the first of these.
+ *
+ * z_phys_nd, z_phys_cc and az (always one) are not changed: the base state and the vertical
+ * metric terms keep using lev's own nodes.
+ *
+ * Only the valid region is averaged; ghost cells shared with another box or a periodic image
+ * get the averages through FillBoundary, while the others (outside the domain, and on a level
+ * above 0, beyond the level's coarse/fine boundary) keep the values from lev's own nodes.
+ *
+ * @param[in] lev level of refinement, below max_level
+ */
+void
+ERF::make_metrics_from_finest (int lev)
+{
+    AMREX_ALWAYS_ASSERT(lev < max_level);
+
+    const BoxArray& ba            = detJ_cc[lev]->boxArray();
+    const DistributionMapping& dm = detJ_cc[lev]->DistributionMap();
+    const Real time               = t_new[lev];
+
+    //
+    // Build the nodes of each finer level over lev's boxes, each from the one below it
+    //
+    std::unique_ptr<MultiFab> znd_crse;
+    const MultiFab* crse_znd = z_phys_nd[lev].get();
+    IntVect rr_total(1);
+    for (int l = lev+1; l <= max_level; ++l) {
+        rr_total *= refRatio(l-1);
+        auto znd_fine = std::make_unique<MultiFab>(convert(amrex::refine(ba, rr_total), IntVect(1)),
+                                                   dm, 1, z_phys_nd[lev]->nGrowVect());
+        build_zphys_nd(l, crse_znd, *znd_fine, time);
+        znd_fine->FillBoundary(geom[l].periodicity());
+        znd_crse = std::move(znd_fine);
+        crse_znd = znd_crse.get();
+    }
+
+    //
+    // The metrics at max_level ...
+    //
+    const BoxArray ba_f = amrex::refine(ba, rr_total);
+    auto J_f  = std::make_unique<MultiFab>(ba_f, dm, 1, detJ_cc[lev]->nGrowVect());
+    auto ax_f = std::make_unique<MultiFab>(convert(ba_f, IntVect(1,0,0)), dm, 1, ax[lev]->nGrowVect());
+    auto ay_f = std::make_unique<MultiFab>(convert(ba_f, IntVect(0,1,0)), dm, 1, ay[lev]->nGrowVect());
+    MultiFab az_f(convert(ba_f, IntVect(0,0,1)), dm, 1, az[lev]->nGrowVect());
+    make_J(geom[max_level], *znd_crse, *J_f);
+    make_areas(geom[max_level], *znd_crse, *ax_f, *ay_f, az_f);
+    znd_crse.reset();
+
+    //
+    // ... averaged down one level at a time to lev
+    //
+    for (int l = max_level; l > lev; --l) {
+        const IntVect& rr = refRatio(l-1);
+        rr_total /= rr;
+        std::unique_ptr<MultiFab> J_c, ax_c, ay_c;
+        MultiFab* J_dst  = detJ_cc[lev].get();
+        MultiFab* ax_dst = ax[lev].get();
+        MultiFab* ay_dst = ay[lev].get();
+        if (l-1 > lev) {
+            const BoxArray ba_c = amrex::refine(ba, rr_total);
+            J_c  = std::make_unique<MultiFab>(ba_c, dm, 1, J_f->nGrowVect());
+            ax_c = std::make_unique<MultiFab>(convert(ba_c, IntVect(1,0,0)), dm, 1, ax_f->nGrowVect());
+            ay_c = std::make_unique<MultiFab>(convert(ba_c, IntVect(0,1,0)), dm, 1, ay_f->nGrowVect());
+            J_dst = J_c.get(); ax_dst = ax_c.get(); ay_dst = ay_c.get();
+        }
+        average_down      (*J_f , *J_dst , 0, 1, rr);
+        average_down_faces(*ax_f, *ax_dst, rr);
+        average_down_faces(*ay_f, *ay_dst, rr);
+        if (l-1 > lev) {
+            J_f = std::move(J_c); ax_f = std::move(ax_c); ay_f = std::move(ay_c);
+        }
+    }
+
+    detJ_cc[lev]->FillBoundary(geom[lev].periodicity());
+    ax[lev]->FillBoundary(geom[lev].periodicity());
+    ay[lev]->FillBoundary(geom[lev].periodicity());
 }
 
 /**
@@ -1405,16 +1518,16 @@ ERF::make_physbcs (int lev)
 
     physbcs_cons[lev] = std::make_unique<ERFPhysBCFunct_cons> (lev, geom[lev], domain_bcs_type, domain_bcs_type_d,
                                                                m_bc_extdir_vals, m_bc_neumann_vals,
-                                                               solverChoice.terrain_type,
+                                                               solverChoice.terrain_type, mapfac[lev],
                                                                z_phys_nd[lev], l_use_real_bcs, th_bc_data[lev].data(),
                                                                m_th_file_face);
     physbcs_u[lev]    = std::make_unique<ERFPhysBCFunct_u> (lev, geom[lev], domain_bcs_type, domain_bcs_type_d,
                                                             m_bc_extdir_vals, m_bc_neumann_vals,
-                                                            solverChoice.terrain_type,
+                                                            solverChoice.terrain_type, mapfac[lev],
                                                             z_phys_nd[lev], l_use_real_bcs, xvel_bc_data[lev].data());
     physbcs_v[lev]    = std::make_unique<ERFPhysBCFunct_v> (lev, geom[lev], domain_bcs_type, domain_bcs_type_d,
                                                             m_bc_extdir_vals, m_bc_neumann_vals,
-                                                            solverChoice.terrain_type,
+                                                            solverChoice.terrain_type, mapfac[lev],
                                                             z_phys_nd[lev], l_use_real_bcs, yvel_bc_data[lev].data());
     physbcs_w[lev]    = std::make_unique<ERFPhysBCFunct_w> (lev, geom[lev], domain_bcs_type, domain_bcs_type_d,
                                                             m_bc_extdir_vals, m_bc_neumann_vals,
@@ -1422,6 +1535,12 @@ ERF::make_physbcs (int lev)
                                                             l_use_real_bcs, zvel_bc_data[lev].data());
     // the terrain-following inflow profiles of the lateral faces (xlo.inflow_profile)
     physbcs_cons[lev]->set_inflow_profiles(&m_inflow_profiles);
+    // the base state the state outside the foextrap and open lateral faces is extrapolated from:
+    //    on a moving mesh the one the stages advance with the mesh (base_state_new, equal to
+    //    base_state at the start of each step), so that the fill at the start of a stage uses the
+    //    base state of the mesh the stage starts on, as the dycore does
+    physbcs_cons[lev]->set_base_state((solverChoice.terrain_type == TerrainType::MovingFittedMesh)
+                                      ? &base_state_new[lev] : &base_state[lev]);
     // the lateral inflow faces of a pseudo-incompressible level that give a primitive theta
     //    (<face>.theta, or a theta dirichlet_file read as primitive): see set_pi_inflow_faces
     {

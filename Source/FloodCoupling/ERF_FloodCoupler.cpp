@@ -3,6 +3,7 @@
 #include <ERF_FloodEngineTemplate.H>
 #include <ERF_FloodPrerequisites.H>
 #include <ERF.H>
+#include <ERF_SurfacePressure.H>
 #include <AMReX_ParallelDescriptor.H>
 #include <AMReX_Print.H>
 #include <AMReX_Utility.H>
@@ -25,7 +26,7 @@ namespace {
 
 // Where the flood grid sits, printed once at start-up, and the note when a
 // finer level covers part of it: the flood then reads that level's coarser
-// precipitation and wind.
+// precipitation, wind and surface pressure.
 void report_flood_region (const ERF& erf, int lev, const FloodGrid& fg)
 {
     const Geometry& g = fg.geom;
@@ -37,7 +38,7 @@ void report_flood_region (const ERF& erf, int lev, const FloodGrid& fg)
     if (lev < erf.finestLevel()) {
         amrex::Print() << "[FLOOD] NOTE: the flood grid is on level " << lev << " but the finest level is "
                        << erf.finestLevel() << " (erf.flood.anchor_level = " << lev << "); the flood reads the "
-                       << "precipitation and wind of level " << lev << ". Leave erf.flood.anchor_level unset "
+                       << "precipitation, wind and surface pressure of level " << lev << ". Leave erf.flood.anchor_level unset "
                        << "to put the flood grid on the finest level.\n";
     }
 }
@@ -111,6 +112,7 @@ FloodCoupler::set_precip_reference (const SurfacePrecipAccumulationSources& prec
 {
     AMREX_ALWAYS_ASSERT_WITH_MESSAGE(m_grid_set, "[FLOOD] FloodCoupler: set_flood_grid() before set_precip_reference()");
     m_precip_prev = std::make_unique<MultiFab>(m_ba_cols, m_dm_cols, 2, 0);
+    m_precip_rest_frozen = precip_sources.rest_is_frozen;
     surface_precip_liquid_frozen_accum_k0(*m_precip_prev, precip_sources, m_geom_atm.Domain().smallEnd(2));
 }
 
@@ -118,7 +120,8 @@ void
 FloodCoupler::advance (double time_d, double dt_d,
                        const MultiFab& xvel, const MultiFab& yvel,
                        const MultiFab& z_phys_cc,
-                       const SurfacePrecipAccumulationSources& precip_sources)
+                       const SurfacePrecipAccumulationSources& precip_sources,
+                       const FloodSurfacePressureSources& pres_sources)
 {
     AMREX_ALWAYS_ASSERT_WITH_MESSAGE(m_grid_set, "[FLOOD] FloodCoupler: set_flood_grid() before advance()");
     // ERF keeps its time and step in double; the engine takes the time in
@@ -146,7 +149,17 @@ FloodCoupler::advance (double time_d, double dt_d,
         }
     }
 
-    const FloodForcing forcing{time, dt, xvel, yvel, z_phys_cc, precip.get()};
+    // The pressure at the ground after this step, as ERF's surf_pres
+    std::unique_ptr<MultiFab> pres;
+    if (m_engine->wants_surface_pressure()) {
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(pres_sources.cons,
+            "[FLOOD] FloodCoupler: the engine reads the surface pressure but advance() was given no state");
+        pres = std::make_unique<MultiFab>(m_ba_cols, m_dm_cols, 1, 0);
+        fill_surface_pressure(*pres, 0, *pres_sources.cons, pres_sources.z_nd, pres_sources.z_sfc_nd,
+                              pres_sources.moist, m_geom_atm.CellSize(2), m_geom_atm.Domain().smallEnd(2));
+    }
+
+    const FloodForcing forcing{time, dt, xvel, yvel, z_phys_cc, precip.get(), pres.get()};
     m_engine->advance(forcing);
     // time + dt[lev] in double, as ERF::timeStep sets t_new[lev]
     m_fields_time = time_d + dt_d;
@@ -206,7 +219,7 @@ FloodCoupler::write_checkpoint (const std::string& checkpointname) const
     // and the next step hands that correction to the engine; saving the
     // reference keeps the correction for the step after a restart.
     if (m_precip_prev) {
-        VisMF::Write(*m_precip_prev, checkpointname + "/Level_" + std::to_string(m_lev) + "/FloodPrecipRef");
+        VisMF::Write(*m_precip_prev, checkpointname + "/Level_" + std::to_string(m_lev) + "/" + precip_ref_name());
     }
 }
 
@@ -236,7 +249,10 @@ FloodCoupler::read_checkpoint (const std::string& restart_chkfile, int step)
     // every rank takes the same branch. Every level the checkpoint holds is
     // searched, not only those of this run's amr.max_level, so a restart onto
     // fewer levels stops on the mismatch instead of starting the engine empty.
-    Vector<int> rec(8, -1);   // found, lev, C, ilo, jlo, ihi, jhi, has precipitation reference
+    // found, lev, C, ilo, jlo, ihi, jhi, has this run's precipitation reference,
+    // has a FloodPrecipRef where this run writes FloodPrecipRefIce
+    Vector<int> rec(9, -1);
+    const std::string ref_name = precip_ref_name();
     if (ParallelDescriptor::IOProcessor()) {
         for (int l = 0; amrex::FileExists(restart_chkfile + "/Level_" + std::to_string(l)); ++l) {
             const std::string f = restart_chkfile + "/Level_" + std::to_string(l) + "/FloodGrid";
@@ -245,8 +261,9 @@ FloodCoupler::read_checkpoint (const std::string& restart_chkfile, int step)
             rec[0] = 1;
             is >> rec[1] >> rec[2] >> rec[3] >> rec[4] >> rec[5] >> rec[6];
             if (!is) { rec[0] = 0; }   // unreadable record
-            rec[7] = amrex::FileExists(restart_chkfile + "/Level_" + std::to_string(l)
-                                       + "/FloodPrecipRef_H") ? 1 : 0;
+            const std::string lev_dir = restart_chkfile + "/Level_" + std::to_string(l);
+            rec[7] = amrex::FileExists(lev_dir + "/" + ref_name + "_H") ? 1 : 0;
+            rec[8] = (ref_name != "FloodPrecipRef" && amrex::FileExists(lev_dir + "/FloodPrecipRef_H")) ? 1 : 0;
             break;
         }
     }
@@ -266,11 +283,21 @@ FloodCoupler::read_checkpoint (const std::string& restart_chkfile, int step)
     m_engine->read_checkpoint(restart_chkfile, step);
     // The reference the flood last read, which can differ from the restored
     // accumulators under a finer level (write_checkpoint)
+    if (rec[7] == 0 && rec[8] == 1 && m_precip_prev) {
+        // A reference written with the cloud ice in the liquid part: the one taken
+        // from the restored accumulators (set_precip_reference) is kept. Without a
+        // finer level those accumulators are what the flood last read; under one,
+        // the finer level's last correction is not handed to the engine.
+        amrex::Print() << "[FLOOD] The checkpoint holds FloodPrecipRef, written before the cloud ice of"
+                          " WSM6 and WDM6 counted as frozen; the flood ignores it and takes its reference"
+                          " from the restored accumulators, so a correction pending from a finer level"
+                          " at the checkpoint is not carried over.\n";
+    }
     if (rec[7] == 1 && m_precip_prev) {
         MultiFab ref;
-        VisMF::Read(ref, restart_chkfile + "/Level_" + std::to_string(m_lev) + "/FloodPrecipRef");
+        VisMF::Read(ref, restart_chkfile + "/Level_" + std::to_string(m_lev) + "/" + ref_name);
         AMREX_ALWAYS_ASSERT_WITH_MESSAGE(ref.nComp() == m_precip_prev->nComp(),
-            "[FLOOD] The checkpoint's FloodPrecipRef has the wrong number of components");
+            "[FLOOD] The checkpoint's " + ref_name + " has the wrong number of components");
         m_precip_prev->ParallelCopy(ref, 0, 0, ref.nComp());
     }
 }

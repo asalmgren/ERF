@@ -53,9 +53,9 @@ ERF::Advance (int lev, double time, double dt_lev, int iteration, int /*ncycle*/
     // microphysics): the surface precipitation accumulation at the start of the step, before
     // the dycore and microphysics change it; its change over the step is the rain the
     // post-dycore update takes (hydrology_end_step below). A no-op otherwise. A level whose
-    // boxes do not span z never runs the balance (the two-stream solver returns early there),
-    // so it takes no rain rate either.
-    if (solverChoice.rad_type == RadiationType::TwoStream && !rad_level_needs_interpolation(lev)) {
+    // balance does not run (a nest aloft, or one with buildings; seb_balance_runs()) takes
+    // no rain rate either.
+    if (solverChoice.rad_type == RadiationType::TwoStream && seb_balance_runs(lev)) {
         two_stream_rad.hydrology_begin_step(lev, micro ? micro->Get_Surface_Precip_Accumulation_Ptrs(lev)
                                                        : SurfacePrecipAccumulationSources{},
                                             geom[lev].Domain().smallEnd(2));
@@ -341,8 +341,8 @@ ERF::Advance (int lev, double time, double dt_lev, int iteration, int /*ncycle*/
         check_vels_for_nans(rU_old[lev],rV_old[lev],rW_old[lev]);
     }
 
-    // We only test on low temp if we have a moisture model because we are protecting against
-    //    the test on low temp inside the moisture models
+    // We only test on low temp if we have a moisture model, whose saturation vapor
+    //    pressure correlations are only fit down to sat_min_fit_t
     if (solverChoice.moisture_type != MoistureType::None) {
         if (verbose > 1) {
             amrex::Print() << "Testing on low temperature before dycore" << std::endl;
@@ -376,8 +376,8 @@ ERF::Advance (int lev, double time, double dt_lev, int iteration, int /*ncycle*/
         check_vels_for_nans(rU_new[lev],rV_new[lev],rW_new[lev]);
     }
 
-    // We only test on low temp if we have a moisture model because we are protecting against
-    //    the test on low temp inside the moisture models
+    // We only test on low temp if we have a moisture model, whose saturation vapor
+    //    pressure correlations are only fit down to sat_min_fit_t
     if (solverChoice.moisture_type != MoistureType::None) {
         if (verbose > 1) {
             amrex::Print() << "Testing on low temperature after dycore" << std::endl;
@@ -561,15 +561,21 @@ ERF::Advance (int lev, double time, double dt_lev, int iteration, int /*ncycle*/
 
 #ifdef ERF_USE_FLOOD
     // Advance the flood on the level its grid refines (erf.flood.anchor_level),
-    // with the wind after the dycore and, when the engine asks for it, the
-    // surface precipitation of this step's microphysics. Nothing returns.
+    // with the wind after the dycore and, when the engine asks for them, the
+    // surface precipitation of this step's microphysics and the surface
+    // pressure of the state after it. Nothing returns.
     if (m_flood_coupler && lev == m_flood_coupler->level()) {
         const SurfacePrecipAccumulationSources precip_sources =
             micro ? micro->Get_Surface_Precip_Accumulation_Ptrs(lev)
                   : SurfacePrecipAccumulationSources{};
+        FloodSurfacePressureSources pres_sources;
+        pres_sources.cons     = &vars_new[lev][Vars::cons];
+        pres_sources.z_nd     = z_phys_nd[lev].get();
+        pres_sources.z_sfc_nd = (z_phys_nd[lev]) ? z_sfc_nd[lev].get() : nullptr;
+        pres_sources.moist    = (solverChoice.moisture_type != MoistureType::None);
         m_flood_coupler->advance(time, dt_lev,
                                  vars_new[lev][Vars::xvel], vars_new[lev][Vars::yvel],
-                                 *z_phys_cc[lev], precip_sources);
+                                 *z_phys_cc[lev], precip_sources, pres_sources);
     }
 #endif
 
@@ -599,7 +605,7 @@ ERF::Advance (int lev, double time, double dt_lev, int iteration, int /*ncycle*/
         if (m_SurfaceModel) {
             radiation_inputs = m_SurfaceModel->get_radiation_fields(lev);
         }
-        if (!rad_level_needs_interpolation(lev)) {
+        if (seb_balance_runs(lev)) {
             two_stream_rad.hydrology_end_step(lev, micro ? micro->Get_Surface_Precip_Accumulation_Ptrs(lev)
                                                          : SurfacePrecipAccumulationSources{},
                                               geom[lev].Domain().smallEnd(2), dt_lev);
@@ -610,7 +616,8 @@ ERF::Advance (int lev, double time, double dt_lev, int iteration, int /*ncycle*/
                                qheating_rates[lev].get(), rad_fluxes[lev].get(),
                                t_surf, sfc_sens_flux, sfc_laten_flux, lat_ptr, lon_ptr,
                                time + dt_lev + start_time, use_datetime,
-                               lmask_lev[lev].empty() ? nullptr : lmask_lev[lev][0].get());
+                               lmask_lev[lev].empty() ? nullptr : lmask_lev[lev][0].get(),
+                               seb_surface_maps(lev));
     }
     if (solverChoice.compute_mean_vars) {
         // The interval window is shared by all AMR levels.  Reset it before

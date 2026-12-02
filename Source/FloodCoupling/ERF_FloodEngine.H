@@ -19,8 +19,9 @@ class ERF;
  * precipitation as its source. The shared coupling layer (FloodCoupler) owns
  * everything that touches the atmosphere: the flood grid's placement on one
  * level, the precipitation of each step taken from the microphysics
- * accumulators, the wind handed to the engine, the engine's fields in the ERF
- * plotfile and the check that a restart uses the same flood grid. An engine
+ * accumulators, the wind and the surface pressure handed to the engine, the
+ * engine's fields in the ERF plotfile and the check that a restart uses the
+ * same flood grid. An engine
  * sees only this interface, FloodForcing and the helpers of ERF_FloodGrid.H.
  *
  * The flood coupling is one-way in this version: the engine reads the
@@ -68,14 +69,15 @@ struct FloodForcing
     /**
      * Surface precipitation of this step on the k = 0 slabs [kg/m2, equal to
      * mm of liquid water]: component 0 the liquid part, component 1 the frozen
-     * part (snow, graupel and hail as liquid-water equivalent; Morrison and
-     * WSM6 count their cloud-water fallout, and Morrison its cloud-ice
-     * fallout, as liquid). It is the change of the microphysics accumulators
-     * over the step, so the sum over the steps of a run is the change of ERF's
-     * own accumulation over the run. Not bounded at zero: the liquid part is
-     * the total less the frozen part for a scheme with a total accumulator and
-     * can be slightly negative from round-off; an engine that bounds it should
-     * carry the negative part to the next step. Where a finer level covers the
+     * part (snow, graupel and hail as liquid-water equivalent; WSM6 and WDM6
+     * also count their cloud-ice fallout as frozen, while Morrison counts its
+     * cloud-water and cloud-ice fallout as liquid). It is the change of the
+     * microphysics accumulators over the step, so the sum over the steps of a
+     * run is the change of ERF's own accumulation over the run. Not bounded at
+     * zero: the part that is a difference of two accumulators (the liquid part
+     * for Morrison, the frozen part for WSM6 and WDM6) can be slightly negative
+     * from round-off; an engine that bounds it should carry the negative part
+     * to the next step. Where a finer level covers the
      * flood grid's level, ERF averages the finer accumulators down onto it
      * after the flood's step (and, with super-droplets, at plotfiles and
      * regrids); the next step carries that correction, of either sign, in the
@@ -84,6 +86,24 @@ struct FloodForcing
      * asks for it (FloodEngine::wants_surface_precip).
      */
     const amrex::MultiFab* precip_k0;
+    /**
+     * Pressure at the ground of each column after this step's dycore and
+     * microphysics, on the k = 0 slabs [Pa]: the lowest cell's pressure plus
+     * rho g (dry density) times the height of that cell's center above the
+     * ground, as WRF's PSFC, computed by the same function as ERF's 2D
+     * plotfile field surf_pres (fill_surface_pressure). It is the flood
+     * level's own state at the end of its step: under a finer level it is
+     * taken before that level averages down, and nothing carries the
+     * difference to the next step (unlike precip_k0); with
+     * MovingFittedMesh the height comes from the mesh at the step's start,
+     * as for z_phys_cc. Over ground of varying height it carries the
+     * change of the hydrostatic pressure with that height (about 12 Pa per
+     * m); an engine that needs the pressure on one level (for the gradient
+     * that drives a surge) reduces it to that level itself, from the ground
+     * height it was given at initialize(). nullptr unless the engine asks for
+     * it (FloodEngine::wants_surface_pressure).
+     */
+    const amrex::MultiFab* surface_pressure_k0;
 };
 
 /**
@@ -164,6 +184,15 @@ public:
      * by other sources only (an inflow hydrograph) returns false.
      */
     virtual bool wants_surface_precip () const { return true; }
+
+    /**
+     * @brief The engine takes the surface pressure in FloodForcing
+     *
+     * False by default: the coupling then computes no pressure and hands
+     * nullptr. An engine driven by the air pressure (a storm surge) returns
+     * true.
+     */
+    virtual bool wants_surface_pressure () const { return false; }
 
     /**
      * @brief Write the engine's own state to the checkpoint directory

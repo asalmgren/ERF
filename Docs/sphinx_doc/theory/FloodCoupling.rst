@@ -72,7 +72,8 @@ and registers itself under the name the deck gives in ``erf.flood.engine``:
 what it must do, and compiles as an engine that does nothing. The required
 methods are :cpp:`name`, :cpp:`verify_prerequisites`, :cpp:`initialize` and
 :cpp:`advance`. The others have defaults: :cpp:`start_run`,
-:cpp:`wants_surface_precip` (true), :cpp:`write_checkpoint` (nothing is
+:cpp:`wants_surface_precip` (true), :cpp:`wants_surface_pressure` (false),
+:cpp:`write_checkpoint` (nothing is
 saved), :cpp:`read_checkpoint` (a restart from a checkpoint with flood state
 stops, naming the engine), :cpp:`write_plotfile` (no plotfile),
 :cpp:`plot_var_names` and :cpp:`plot_var` (no fields in the ERF plotfile).
@@ -89,7 +90,10 @@ default), by ``erf.flood.grid_ratio`` (:math:`C`, default 1). Flood cell
 (zero on level 0). The grid keeps the level's box decomposition and MPI owners,
 so the maps between the two grids need no communication. The helpers in
 ``ERF_FloodGrid.H`` copy an atmospheric surface field to every flood cell under
-it and average flood cells back to their column.
+it and average flood cells back to their column. These helpers, the engine
+registry, the common inputs and the start-up checks below are thin wrappers over a layer the
+flood and the fire couplings share (``Source/SurfaceCoupling``), which is
+compiled into any build with either coupling.
 
 The level must satisfy, checked at start-up with a message that names the
 input to change:
@@ -99,10 +103,16 @@ input to change:
   refinement box must reach the domain top);
 * the boxes cover one rectangle;
 * above level 0, the level keeps its boxes for the whole run
-  (``erf.regrid_int = -1``), since the flood grid is built once.
+  (:cpp:`erf.regrid_int` at most 0, or the block's own ``<block>.regrid_int``
+  under MultiBlock; the default is -1, and no wrfinput or met_em nest at that
+  level or a coarser one may start after the run), since the flood grid is
+  built once; with :cpp:`erf.flood.anchor_level` unset, no such nest at a finer level
+  may start after the run either, since it would put a level above the flood
+  grid's during the run.
 
 A refinement level over part of the flood grid is allowed: the flood then
-reads the precipitation and wind of its own level, and a note is printed.
+reads the precipitation, wind and surface pressure of its own level, and a
+note is printed.
 
 What the engine is handed
 -------------------------
@@ -127,6 +137,10 @@ Each step of the flood grid's level, after the dycore and the microphysics,
        on the :math:`k = 0` slab of each box: component 0 liquid, component 1
        frozen (see below for what each scheme counts as frozen). ``nullptr``
        when :cpp:`wants_surface_precip` returns false.
+   * - ``surface_pressure_k0``
+     - The pressure at the ground after the step [Pa] on the :math:`k = 0`
+       slab of each box (see below). ``nullptr`` unless
+       :cpp:`wants_surface_pressure` returns true.
 
 The precipitation is the change of the microphysics surface accumulators over
 the step,
@@ -138,11 +152,11 @@ the step,
 where :math:`A` is the accumulation of ERF's own surface precipitation
 diagnostics, read on the flood grid's level after the step. The sum of
 :math:`P^n` over the steps of a run is therefore the change of :math:`A` over
-the run, to round-off. For a scheme that keeps a total and a frozen
-accumulator, the liquid part is the total less the frozen part and can be
-slightly negative from round-off. An engine that bounds it should carry the
-negative part over to the next step rather than drop it, so that its total
-still equals :math:`A`.
+the run, to round-off. One part can be a difference of two accumulations
+and slightly negative from round-off: the liquid part for Morrison (the total
+less the frozen species) and the frozen part for WSM6 and WDM6 (the total less
+the rain). An engine that bounds it should carry the negative part over to the
+next step rather than drop it, so that its total still equals :math:`A`.
 
 When a finer level covers part of the flood grid's level, ERF averages the
 finer level's accumulators down onto it once the finer level has caught up
@@ -161,13 +175,61 @@ correction; the run total is unchanged.
 
 The two components follow ERF's surface precipitation diagnostics. Kessler
 and the super-droplet model hand rain only. SAM hands rain as liquid and snow
-plus graupel as frozen; its cloud-ice sedimentation does not reach the surface
-accumulators. Morrison and WSM6 keep a total and a frozen accumulator, with
-snow and graupel (and hail) as frozen; the cloud-water fallout and, for
-Morrison, the cloud-ice fallout are in the total and so are counted as liquid.
+plus graupel as frozen; it hands no total, so the cloud ice that its 3D
+``precip_accum`` counts is in neither part. Morrison, WSM6 and WDM6 keep a
+total next to their species accumulators. WSM6 and WDM6 add rain, snow, graupel and the cloud-ice fallout
+to their total, so their liquid part is the rain and their frozen part is the
+total less the rain, which counts the cloud ice as frozen. Morrison adds the
+cloud-water and cloud-ice fallout to its total in one sum; its frozen part is
+snow and graupel, and the rest of its total, both cloud fallouts included, is
+counted as liquid.
 An engine that reads the precipitation needs a moisture model that accumulates
 it (Kessler, SAM, Morrison, WSM6, WDM6 with precipitation); with any other the
 run stops at start-up.
+
+Surface pressure
+~~~~~~~~~~~~~~~~
+
+An engine driven by the air pressure, such as a storm surge, returns true from
+:cpp:`wants_surface_pressure`. Each step the coupling then computes, from the
+state after the dycore and the microphysics,
+
+.. math::
+
+   p_s = p(\rho\theta, q_v)\big|_{k=0} + \rho\, g\, z_{\mathrm{agl}} ,
+
+with :math:`p(\rho\theta, q_v)` the pressure of the lowest cell from ERF's
+equation of state, :math:`\rho` its dry density, :math:`g` the gravity and
+:math:`z_{\mathrm{agl}}` the height of its center above the ground (half the
+cell size on a flat mesh). This is WRF's PSFC and the same function
+(``fill_surface_pressure``, ``Source/Utils/ERF_SurfacePressure.H``) that fills
+the 2D plotfile field ``surf_pres``, so the two are the same numbers at the
+same state. With the dry density the extrapolation is about 4 Pa (0.4 mm of
+inverse-barometer level) below one with the moist density at
+:math:`q_v = 0.0125` and :math:`z_{\mathrm{agl}} = 25` m.
+
+:math:`p_s` is the flood level's state at the end of its own step. With
+``erf.coupling_type = TwoWay``:
+
+* With the flood on the finest level, the average-down at the end of the step
+  moves the state by round-off after the engine was handed :math:`p_s`, so
+  ``surf_pres`` written then may differ in the last digits.
+* With the flood on a level under a finer one (``erf.flood.anchor_level``),
+  the engine is handed that level's own prediction, before the finer level
+  averages down onto it. Unlike the precipitation, nothing carries the
+  difference to the next step. In the example engine over a 60 m hill it is up
+  to 18.6 Pa under the finer level after 20 steps.
+
+With ``MovingFittedMesh`` the height :math:`z_{\mathrm{agl}}` comes from the
+mesh at the start of the step, as for ``z_phys_cc``.
+
+**Why at the ground.** It is the one pressure every engine can use, without a
+choice of datum. Over ground of varying height it also carries the change of
+the hydrostatic pressure with that height, about 12 Pa per m. An engine that
+needs the horizontal gradient of the pressure on one level (a surge model)
+reduces :math:`p_s` to that level itself, from the ground height it is given at
+:cpp:`initialize`. Engines that return false cost nothing: no pressure is
+computed.
 
 Checkpoints and restarts
 ------------------------
@@ -179,9 +241,14 @@ flood grid, or the run stops naming ``erf.flood.anchor_level`` and
 ``erf.flood.grid_ratio``. A checkpoint without a marker (from a run without
 the flood) starts the engine from its initial state and prints a note, so a
 flood can start from an atmosphere spun up without it. The precipitation the
-flood last read is saved next to the marker (``FloodPrecipRef``), so a pending
-correction from a finer level is kept and a restart reproduces a straight run;
-without a marker the reference is taken from the restored accumulators. A restart that regrids level 0 is refused.
+flood last read is saved next to the marker (``FloodPrecipRef``, or
+``FloodPrecipRefIce`` for WSM6 and WDM6, whose split counts the cloud ice as
+frozen), so a pending correction from a finer level is kept and a restart
+reproduces a straight run; without a marker the reference is taken from the
+restored accumulators. A WSM6 or WDM6 checkpoint written before that split
+holds only ``FloodPrecipRef``, with the cloud ice counted as liquid; the run
+prints a note and takes the reference from the restored accumulators, so a
+pending finer-level correction in that checkpoint is not carried over. A restart that regrids level 0 is refused.
 
 Output
 ------

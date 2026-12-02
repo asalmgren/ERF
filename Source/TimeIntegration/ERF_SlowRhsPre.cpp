@@ -389,6 +389,25 @@ void erf_slow_rhs_pre (int level, int finest_level,
     // We need extra values of Omega in the vertical if grids are decomposed vertically
     Omega.FillBoundary(geom.periodicity());
 
+    // When anelastic or pseudo-incompressible we must reset these to 0 each RK step.  This is
+    // a pass of its own because the loop below writes avg_xmom etc. on all faces of its tile
+    // (in AdvectionSrcForRho) and then reads them, while the faces at the high end of a tile
+    // belong to the next tile's nodaltilebox: zeroed in that loop, they could be reset by the
+    // next tile, on another thread, between this tile's write and its read.  With EB,
+    // EBAdvectionSrcForRho also writes one layer of tangential faces in the neighbouring
+    // tiles, which are exposed the same way.
+    if (l_anelastic) {
+#ifdef _OPENMP
+#pragma omp parallel if (Gpu::notInLaunchRegion())
+#endif
+        for ( MFIter mfi(S_data[IntVars::cons],TileNoZ()); mfi.isValid(); ++mfi)
+        {
+            avg_xmom[mfi].template setVal<RunOn::Device>(0,mfi.nodaltilebox(0));
+            avg_ymom[mfi].template setVal<RunOn::Device>(0,mfi.nodaltilebox(1));
+            avg_zmom[mfi].template setVal<RunOn::Device>(0,ShrinkZmomBoxAtDomainEnds(mfi.nodaltilebox(2), domain));
+        }
+    }
+
 #ifdef _OPENMP
 #pragma omp parallel if (Gpu::notInLaunchRegion())
 #endif
@@ -440,13 +459,6 @@ void erf_slow_rhs_pre (int level, int finest_level,
         const Array4<Real>& rho_u_old = S_old[IntVars::xmom].array(mfi);
         const Array4<Real>& rho_v_old = S_old[IntVars::ymom].array(mfi);
         const Array4<Real>& rho_w_old = S_old[IntVars::zmom].array(mfi);
-
-        if (l_anelastic) {
-            // When anelastic or pseudo-incompressible we must reset these to 0 each RK step
-            avg_xmom[mfi].template setVal<RunOn::Device>(0,tbx);
-            avg_ymom[mfi].template setVal<RunOn::Device>(0,tby);
-            avg_zmom[mfi].template setVal<RunOn::Device>(0,tbz);
-        }
 
         Array4<Real> avg_xmom_arr = avg_xmom.array(mfi);
         Array4<Real> avg_ymom_arr = avg_ymom.array(mfi);
@@ -503,11 +515,11 @@ void erf_slow_rhs_pre (int level, int finest_level,
         const GpuArray<const Array4<Real>, AMREX_SPACEDIM>
             flx_arr{{AMREX_D_DECL(flux[0].array(), flux[1].array(), flux[2].array())}};
 
-        // On an anelastic or pseudo-incompressible level, in the stage whose fluxes are refluxed, the diffusion of (rho theta)
+        // In the stage whose fluxes are refluxed, the diffusion of (rho theta)
         // adds its face fluxes to flux[] too, so that the flux registers see the diffusive as well as
         // the advective transport (EB diffusion does not do this), as in erf_slow_rhs_post
         const ScalarDiffusionRefluxViews* l_reflux_diffusion =
-            (l_reflux && l_anelastic && !l_use_eb) ? &flx_arr : nullptr;
+            (l_reflux && !l_use_eb) ? &flx_arr : nullptr;
 
         // Define flux arrays for momentum variables (used only for EB now)
         GpuArray<Array4<Real>, AMREX_SPACEDIM> flx_u_arr{};
@@ -687,7 +699,7 @@ void erf_slow_rhs_pre (int level, int finest_level,
             // by (1 - implicit_fac) and add in the implicit contribution with
             // ERF_Implicit.H
             if (l_use_stretched_dz) {
-                DiffusionSrcForState_S(bx, domain, n_start, n_comp,
+                DiffusionSrcForState_S(bx, domain, n_start, n_comp, u, v,
                                        cell_data, cell_prim, cell_rhs,
                                        diffflux_x, diffflux_y, diffflux_z,
                                        stretched_dz_d, dxInv,
@@ -698,7 +710,7 @@ void erf_slow_rhs_pre (int level, int finest_level,
                                        bc_ptr_d, l_apply_surface_layer_fluxes_in_diffusion, SurfLayer, l_vert_implicit_fac,
                                        l_reflux_diffusion);
             } else if (l_use_terrain_fitted_coords) {
-                DiffusionSrcForState_T(bx, domain, n_start, n_comp, l_rotate,
+                DiffusionSrcForState_T(bx, domain, n_start, n_comp, l_rotate, u, v,
                                        cell_data, cell_prim, cell_rhs,
                                        diffflux_x, diffflux_y, diffflux_z,
                                        z_nd, z_cc, ax_arr, ay_arr, az_arr, detJ_arr,
@@ -979,11 +991,13 @@ void erf_slow_rhs_pre (int level, int finest_level,
         // weighted as in that update (RefluxStageWeight)
         // On anelastic levels we reflux (rho theta); the density is fixed so there is no density flux.
         //       On pseudo-incompressible levels the density evolves, so we reflux rho and (rho theta).
-        //       Compressible levels do not reflux either rho or (rho theta) (see ERF::post_timestep).
+        //       On compressible levels we reflux (rho theta): its flux here is the part carried by the
+        //       stage momenta, and the acoustic substeps register the rest; their density is not refluxed
+        //       (see ERF::post_timestep).
         // The flux components are indexed by conserved state component, which is why srccomp and
         //       destcomp below are both the state component being refluxed.
-        if (l_reflux && l_anelastic) {
-            int strt_comp_reflux = l_fixed_rho ? RhoTheta_comp : Rho_comp;
+        if (l_reflux) {
+            int strt_comp_reflux = (l_fixed_rho || !l_anelastic) ? RhoTheta_comp : Rho_comp;
             int  num_comp_reflux = RhoTheta_comp + 1 - strt_comp_reflux;
             if (level < finest_level) {
                 fr_as_crse->CrseAdd(mfi, {{AMREX_D_DECL(&(flux[0]), &(flux[1]), &(flux[2]))}},

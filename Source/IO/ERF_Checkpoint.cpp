@@ -31,10 +31,6 @@
 
 using namespace amrex;
 
-#ifdef ERF_USE_NETCDF
-double read_start_time_from_wrfinput (int lev, const std::string& fname);
-#endif
-
 namespace
 {
 
@@ -128,7 +124,8 @@ ERF::WriteCheckpointFile () const
             schema << erf_sbm::restart_schema(sbm_state_manager->layout(),
                                               boundaries.identity(),
                                               erf_sbm::particle_mixing_schema(
-                                                  sbm_transport->particle_mixing()));
+                                                  sbm_transport->particle_mixing(), boundaries,
+                                                  sbm_transport->mixing_mesh()));
             if (!schema.good()) FileOpenFailed(schema_file);
             if (!boundaries.all_periodic()) {
                 const std::string ledger_file = checkpointname + "/SBM_BoundaryLedger";
@@ -263,6 +260,28 @@ ERF::WriteCheckpointFile () const
                    LsmStepFile << lsm.Get_LSM_Step(lev) << " ";
                }
                LsmStepFile << "\n";
+           }
+       }
+
+       // The CFL limit of erf.fixed_dt (ERF::CheckFixedDtCFLLimit): erf.cfl, and per level the
+       // fixed dt and fixed fast dt given in the inputs and those the run reached (lower if the
+       // limit lowered them), so a restart with the same inputs continues with exactly the
+       // same dt and does not check the restored grids again
+       if (fixed_dt_cfl_limit && fixed_dt_input[0] > 0.0) {
+           std::string FixedDtFileName(checkpointname + "/fixed_dt_cfl_limit");
+           std::ofstream FixedDtFile;
+           FixedDtFile.open(FixedDtFileName.c_str(), std::ofstream::out   |
+                                                     std::ofstream::trunc |
+                                                     std::ofstream::binary);
+           if(! FixedDtFile.good()) {
+               FileOpenFailed(FixedDtFileName);
+           } else {
+               FixedDtFile.precision(17);
+               FixedDtFile << static_cast<double>(cfl) << " " << max_level+1 << "\n";
+               for (int lev = 0; lev <= max_level; ++lev) {
+                   FixedDtFile << fixed_dt_input[lev] << " " << fixed_fast_dt_input[lev] << " "
+                               << fixed_dt[lev]       << " " << fixed_fast_dt[lev]       << "\n";
+               }
            }
        }
 
@@ -823,6 +842,10 @@ ERF::WriteCheckpointFile () const
     }
 #endif
 
+    // The impulse of the last momentum reflux, which the next coarse step gives
+    // (erf.momentum_reflux, ERF_MomentumReflux.cpp)
+    write_momentum_reflux_checkpoint(checkpointname);
+
     if (m_SurfaceModel) {
         m_SurfaceModel->WriteCheckpoint(checkpointname);
     }
@@ -1080,19 +1103,22 @@ ERF::convert_legacy_surface_temperature (
             has_own_init_file(lev) ? static_cast<int>(nc_init_file[lev].size()) : 0;
 
         // Whether an init file after the first, of a finer level that reads its own, had
-        // started by the time of the checkpoint, timed as ErrorEst times it, from the first
-        // init file of the coarser level: without one, it may have
+        // started by the time of the checkpoint, as the binary that wrote the checkpoint timed
+        // it: ErrorEst then measured it from the first init file of the coarser level, not from
+        // level 0 as it does now, which differs for a level of 2 or more whose parent started
+        // late. Without the coarser level's file, it may have
         bool later_init_file_started = false;
         std::string started_file;
         if (lev > 0 && num_own_init_files > 1 && (nc_low_file.empty() || has_own_low_file(lev))) {
             later_init_file_started = true;
-            if (has_own_init_file(lev-1)) {
-                std::vector<double> start_times(num_own_init_files);
-                for (int i = 0; i < num_own_init_files; ++i) {
-                    start_times[i] = read_start_time_from_wrfinput(lev, nc_init_file[lev][i]);
-                }
-                const double coarser_start =
-                    read_start_time_from_wrfinput(lev-1, nc_init_file[lev-1][0]);
+            if (has_own_init_file(lev-1) &&
+                static_cast<int>(nc_init_file_start[lev].size()) == num_own_init_files &&
+                (lev-1 == 0 || !nc_init_file_start[lev-1].empty()))
+            {
+                // Both measured from the start of level 0 (set_nest_start_times)
+                const std::vector<double> start_times(nc_init_file_start[lev].begin(),
+                                                      nc_init_file_start[lev].end());
+                const double coarser_start = (lev-1 == 0) ? 0.0 : nc_init_file_start[lev-1][0];
                 const int started =
                     cst::first_started_later_init_file(start_times, coarser_start, t_new[lev-1]);
                 later_init_file_started = (started > 0);
@@ -1361,7 +1387,8 @@ ERF::ReadCheckpointFile ()
         if (!erf_sbm::restart_schema_matches(sbm_state_manager->layout(), persisted_schema,
                                              boundaries.identity(),
                                              erf_sbm::particle_mixing_schema(
-                                                 sbm_transport->particle_mixing()))) {
+                                                 sbm_transport->particle_mixing(), boundaries,
+                                                 sbm_transport->mixing_mesh()))) {
             Abort("SBM restart schema does not exactly match the active spectral layout, "
                   "M3 transport, physical boundary identity and particle mixing");
         }
@@ -2089,6 +2116,13 @@ ERF::ReadCheckpointFile ()
                 0, 0, 1, ng, /*src_ghosts=*/true, erf_checkpoint::lateral_periodicity(geom[lev]));
             update_terrain_arrays(lev);
 
+            // update_terrain_arrays made z_phys_cc from the nodes; a nested base state needs the
+            //    heights that hold it in balance.  They are placed by rebuilding it, which gives
+            //    the base state the checkpoint holds (it depends only on the level's columns)
+            if (nested_base_state(lev)) {
+                build_nested_base_state(lev, base_state[lev]);
+            }
+
 #if 0
             if ( (solverChoice.init_type != InitType::WRFInput) && (solverChoice.init_type != InitType::Metgrid) ) {
                 check_mesh_type(lev);
@@ -2097,6 +2131,11 @@ ERF::ReadCheckpointFile ()
         } else {
             // z_phys_nd keeps the heights init_stuff gave it, but z_sfc_nd is made from it only here
             update_zsfc_nd(lev);
+
+            // As above, for a nested base state on a flat ConstantDz mesh
+            if (nested_base_state(lev)) {
+                build_nested_base_state(lev, base_state[lev]);
+            }
         }
 
         // Level creation may initially see placeholder metric fields. Rebuild
@@ -2112,6 +2151,9 @@ ERF::ReadCheckpointFile ()
                     lev, *detJ_cc[lev], *mapfac[lev][MapFacType::m_x],
                     *mapfac[lev][MapFacType::m_y], diagnostic)) {
                 amrex::Abort("SBM M3 restart mapped measure: " + diagnostic);
+            }
+            if (!sbm_transport->admit_terrain_geometry(lev, *z_phys_nd[lev], diagnostic)) {
+                amrex::Abort(diagnostic);
             }
         }
 
@@ -2520,6 +2562,12 @@ ERF::ReadCheckpointFile ()
 #endif
     } // for lev
 
+    // The impulse of the last momentum reflux before the checkpoint, which the first coarse
+    // step of this run gives (erf.momentum_reflux, ERF_MomentumReflux.cpp)
+    for (int lev = 0; lev < finest_level; ++lev) {
+        read_momentum_reflux_checkpoint(lev);
+    }
+
     // The wrfinput land and soil fields that no land model takes: data of the initial time,
     // restored onto this run's grids. A checkpoint written before they were stored leaves
     // the holder empty.
@@ -2529,6 +2577,45 @@ ERF::ReadCheckpointFile ()
         for (int lev = 0; lev <= finest_level; ++lev) { period[lev] = geom[lev].periodicity(); }
         wrf_surface_fields.read_checkpoint(restart_chkfile, finest_level+1, ba2d, dmap,
                                            ng_sfc, period, refRatio());
+    }
+
+    // The fixed dt of the run that wrote the checkpoint, if the inputs still give the same fixed
+    // dt on every level: restored exactly (lowered if the CFL limit lowered it).  With the same
+    // erf.cfl the restored grids are taken as checked, so the restart continues exactly as the
+    // run would have; with a different erf.cfl, ComputeDt checks them again
+    if (fixed_dt_cfl_limit && fixed_dt[0] > zero &&
+        amrex::FileExists(restart_chkfile + "/fixed_dt_cfl_limit")) {
+        Vector<char> FixedDtCharPtr;
+        ParallelDescriptor::ReadAndBcastFile(restart_chkfile + "/fixed_dt_cfl_limit", FixedDtCharPtr);
+        std::istringstream fixed_dt_is(std::string(FixedDtCharPtr.dataPtr()), std::istringstream::in);
+        double chk_cfl = -1.0;
+        int chk_nlevs = 0;
+        fixed_dt_is >> chk_cfl >> chk_nlevs;
+        bool same_inputs = (chk_nlevs == max_level+1);
+        Vector<double> chk_dt(max_level+1), chk_fast_dt(max_level+1);
+        for (int lev = 0; same_inputs && lev <= max_level; ++lev) {
+            double given_dt = 0.0, given_fast_dt = 0.0;
+            fixed_dt_is >> given_dt >> given_fast_dt >> chk_dt[lev] >> chk_fast_dt[lev];
+            same_inputs = !fixed_dt_is.fail() && given_dt == fixed_dt[lev] && given_fast_dt == fixed_fast_dt[lev] &&
+                          chk_dt[lev] > 0.0 && chk_dt[lev] <= fixed_dt[lev];
+        }
+        if (same_inputs) {
+            if (chk_dt[0] < fixed_dt[0]) {
+                fixed_dt      = chk_dt;
+                fixed_fast_dt = chk_fast_dt;
+                Print() << "Restored the fixed dt lowered to the CFL limit from the checkpoint: "
+                        << fixed_dt[0] << " at level 0" << std::endl;
+            }
+            if (chk_cfl == static_cast<double>(cfl)) {
+                fixed_dt_check_grids.resize(finest_level+1);
+                for (int lev = 0; lev <= finest_level; ++lev) {
+                    fixed_dt_check_grids[lev] = grids[lev];
+                }
+            } else {
+                Print() << "erf.cfl = " << cfl << " differs from the " << chk_cfl
+                        << " of the checkpoint; checking the fixed dt against it again" << std::endl;
+            }
+        }
     }
 
     // erf.use_variable_beta_s, if it was turned on during the run that wrote the checkpoint and

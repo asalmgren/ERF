@@ -16,6 +16,7 @@
 #include <ERF_SurfaceMoisture.H>
 #include <ERF_SEBTurbulentFlux.H>
 #include <ERF_SEBLandMask.H>
+#include <ERF_SEBNestForcing.H>
 #include <ERF_OrbCosZenith.H>
 #include <AMReX_Print.H>
 #include <AMReX_ParallelDescriptor.H>
@@ -245,10 +246,13 @@ TwoStreamRadiation::resize (int nlevs_max)
     m_sw_dn_sfc.resize(nlevs_max);
     m_lw_dn_sfc.resize(nlevs_max);
     m_cos_zenith.resize(nlevs_max);
+    m_sfc_down.resize(nlevs_max);
+    m_sfc_down_set.resize(nlevs_max, 0);
     m_q_sfc.resize(nlevs_max);
     m_t_deep.resize(nlevs_max);
     m_q_deep.resize(nlevs_max);
     m_moisture.resize(nlevs_max);
+    m_sw_down_restart.resize(nlevs_max);
     m_canopy.resize(nlevs_max);
     m_canopy_cosz.resize(nlevs_max);
     m_canopy_alb.resize(nlevs_max);
@@ -339,6 +343,8 @@ TwoStreamRadiation::define_level (int lev,
         } else {
             m_moisture[lev].reset();
         }
+        // Made again only by read_checkpoint; a level defined anew starts without it.
+        m_sw_down_restart[lev].reset();
         // The precipitation rate of the step, and the hydrology's running totals (each a
         // no-op when it is off).
         m_precip.define_level(lev, rad_choice, ba2d, dm);
@@ -346,6 +352,17 @@ TwoStreamRadiation::define_level (int lev,
         // The snow water equivalent and its running totals (a no-op when it is off).
         m_snow.define_level(lev, rad_choice, ba2d, dm, ng_sfc);
     }
+    // The downwelling radiation at the ground (surface_downwelling()): on a level that
+    // sweeps, for a nest below it; on a nest, what the parent hands it. One ghost column:
+    // when a level is the parent of a nest, ERF::fill_seb_nest_forcing() refreshes it
+    // (seb_extend_halo()) before the interpolation reads it.
+    if (rad_choice.seb_enable && rad_choice.seb_prognostic_enable && rad_choice.seb_use_radiation_fluxes) {
+        m_sfc_down[lev] = std::make_unique<MultiFab>(ba2d, dm, SFC_DOWN_NCOMP, ng_sfc);
+        m_sfc_down[lev]->setVal(0.0);
+    } else {
+        m_sfc_down[lev].reset();
+    }
+    m_sfc_down_set[lev] = 0;
 
     // The land-model forcing (see the members). It holds the lsm_undefined sentinel until a
     // sweep on this level fills it. Zero would be a valid forcing (night, no sky), so a copy
@@ -391,6 +408,14 @@ TwoStreamRadiation::define_level (int lev,
     // The level may have new grids: look at its land mask again.
     m_water_message[lev] = -1;
     m_flux_diag[lev] = FluxDiag{};
+}
+
+bool
+TwoStreamRadiation::balance_on_nest (int lev, const BoxArray& ba, const Box& dom) const
+{
+    return lev > 0 && seb_prognostic_active() &&
+           !rad_boxes_span_column(ba, dom) && rad_boxes_on_ground(ba, dom) &&
+           !has_building_cover(lev) && !supplies_land_forcing(lev);
 }
 
 void
@@ -603,7 +628,7 @@ copy_surface_plane (const MultiFab& src2d, MultiFab& dst)
 }
 
 const MultiFab*
-TwoStreamRadiation::seb_surface_moisture (int lev)
+TwoStreamRadiation::seb_surface_moisture (int lev, const SEBTypeMaps& maps)
 {
     if (!active() || !m_rad->seb_enable || !m_rad->seb_surface_layer_uses_moisture ||
         lev >= static_cast<int>(m_moisture.size()) || !m_moisture[lev] || !m_q_sfc[lev]) {
@@ -629,6 +654,7 @@ TwoStreamRadiation::seb_surface_moisture (int lev)
     const Real rs_max = vegetated ? veg->rs_max : Real(0.0);
     const Real rgl = vegetated ? veg->rgl : Real(0.0);
     const Real t_opt = vegetated ? veg->t_opt : Real(0.0);
+    const Real hs = vegetated ? veg->hs : Real(0.0);
     const Real smc_max = has_soil ? soil->smc_max : Real(0.0);
     const Real bb = has_soil ? soil->bb : Real(0.0);
     const Real psi_sat = has_soil ? soil->psi_sat : Real(0.0);
@@ -636,11 +662,34 @@ TwoStreamRadiation::seb_surface_moisture (int lev)
     const Real resistance_exponent = noahmp_soil_resistance_exponent;
 
     MultiFab& out = *m_moisture[lev];
+
+    // The categories of the file (erf.radiation.seb_soil_type_from_file and
+    // seb_vegetation_type_from_file). Each needs the one category of its kind, which
+    // RadChoice::init_params checked; a map without it is not used.
+    const bool soil_map = (maps.soil != nullptr) && has_soil;
+    const bool veg_map = (maps.vegetation != nullptr) && vegetated;
+    const bool use_mask = (soil_map || veg_map) && (maps.land_mask != nullptr);
+    for (const iMultiFab* m : {soil_map ? maps.soil : nullptr, veg_map ? maps.vegetation : nullptr,
+                               use_mask ? maps.land_mask : nullptr}) {
+        if (m && (m->boxArray() != out.boxArray() || m->DistributionMap() != out.DistributionMap())) {
+            Abort("TwoStreamRadiation::seb_surface_moisture: the soil or land-use categories or "
+                  "the land mask of "
+                  "level " + std::to_string(lev) + " are not on the grids of the surface fields");
+        }
+    }
+    // The tables in device memory, made once; the kernel reads them through a pointer.
+    if (!m_type_tables) { m_type_tables = std::make_unique<SEBTypeTablesOnDevice>(); }
+    const SEBTypeTables* const tables = m_type_tables->data();
+
     const MultiFab& q_s = *m_q_sfc[lev];
     const MultiFab& t_s = *m_t_sfc[lev];
     // The shortwave down at the surface, from the net the balance holds and the albedo.
     const MultiFab* sw_net = m_sw_flux_sfc[lev].get();
     const MultiFab* albedo = m_alb_sw[lev].get();
+    // Right after a restart, until the first call of advance refills the net shortwave:
+    // the shortwave down of the checkpoint (see write_checkpoint).
+    const MultiFab* sw_down_chk = (lev < static_cast<int>(m_sw_down_restart.size()))
+                                ? m_sw_down_restart[lev].get() : nullptr;
 #ifdef _OPENMP
 #pragma omp parallel if (Gpu::notInLaunchRegion())
 #endif
@@ -651,29 +700,66 @@ TwoStreamRadiation::seb_surface_moisture (int lev)
         const auto t_arr = t_s.const_array(mfi);
         const auto sw_arr = (vegetated && sw_net) ? sw_net->const_array(mfi) : Array4<const Real>{};
         const auto alb_arr = (vegetated && albedo) ? albedo->const_array(mfi) : Array4<const Real>{};
+        const auto chk_arr = (vegetated && sw_down_chk) ? sw_down_chk->const_array(mfi) : Array4<const Real>{};
+        const auto soil_arr = soil_map ? maps.soil->const_array(mfi) : Array4<const int>{};
+        const auto veg_arr = veg_map ? maps.vegetation->const_array(mfi) : Array4<const int>{};
+        const auto mask_arr = use_mask ? maps.land_mask->const_array(mfi) : Array4<const int>{};
         ParallelFor(bx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
         {
-            const Real soil_factor = seb_moisture_availability(q_arr(i, j, k), q_wilt, q_fc);
+            // The maps apply on land (land mask >= 1); a water column keeps the inputs'.
+            const bool land = !use_mask || mask_arr(i, j, k) >= 1;
+            // The column's soil: its category's where the map holds a usable one, the one
+            // category of the inputs elsewhere.
+            Real c_wilt = q_wilt, c_fc = q_fc, c_smc_max = smc_max, c_bb = bb, c_psi_sat = psi_sat;
+            if (soil_map && land) {
+                const SEBSoilColumnParams& sp = tables->soil_of(soil_arr(i, j, k));
+                if (sp.usable) {
+                    c_wilt = sp.wilt;
+                    c_fc = sp.fc;
+                    c_smc_max = sp.smc_max;
+                    c_bb = sp.bb;
+                    c_psi_sat = sp.psi_sat;
+                }
+            }
+            // The column's canopy: its category's where the map holds one, with no
+            // vegetation for a category without (13, 15, 16, 17, 20).
+            bool c_vegetated = vegetated;
+            Real c_rs_min = rs_min, c_rs_max = rs_max, c_rgl = rgl, c_t_opt = t_opt, c_hs = hs;
+            if (veg_map && land) {
+                const SEBVegetationColumnParams& vp = tables->veg_of(veg_arr(i, j, k));
+                if (vp.valid) {
+                    c_vegetated = (vp.vegetated != 0);
+                    c_rs_min = vp.rs_min;
+                    c_rs_max = vp.rs_max;
+                    c_rgl = vp.rgl;
+                    c_t_opt = vp.t_opt;
+                    c_hs = c_vegetated ? vp.hs : Real(0.0);
+                }
+            }
+
+            const Real soil_factor = seb_moisture_availability(q_arr(i, j, k), c_wilt, c_fc);
             out_arr(i, j, k, SoilFactor) = soil_factor;
-            out_arr(i, j, k, VegetationFraction) = f_veg;
+            out_arr(i, j, k, VegetationFraction) = c_vegetated ? f_veg : Real(0.0);
             Real r_c = no_flux_resistance;
             Real r_soil = no_flux_resistance;
-            if (vegetated) {
+            if (c_vegetated) {
                 const Real a = (alb_arr) ? alb_arr(i, j, k) : Real(0.0);
-                const Real sw_down = (sw_arr && a < Real(1.0)) ? sw_arr(i, j, k) / (Real(1.0) - a) : Real(0.0);
-                r_c = seb_canopy_resistance_without_vpd(rs_min, rs_max, rgl, t_opt, lai, sw_down,
-                                                        t_arr(i, j, k), soil_factor);
+                const Real sw_down = chk_arr ? chk_arr(i, j, k)
+                                   : ((sw_arr && a < Real(1.0)) ? sw_arr(i, j, k) / (Real(1.0) - a) : Real(0.0));
+                r_c = seb_canopy_resistance_without_vpd(c_rs_min, c_rs_max, c_rgl, c_t_opt, lai,
+                                                        sw_down, t_arr(i, j, k), soil_factor);
             }
             Real rh_ground = Real(1.0);
             if (has_soil) {
-                r_soil = seb_soil_evaporation_resistance(q_arr(i, j, k), smc_max, q_wilt, bb, d1,
+                r_soil = seb_soil_evaporation_resistance(q_arr(i, j, k), c_smc_max, c_wilt, c_bb, d1,
                                                          resistance_exponent);
-                rh_ground = seb_soil_surface_relative_humidity(q_arr(i, j, k), smc_max, psi_sat,
-                                                               bb, t_arr(i, j, k));
+                rh_ground = seb_soil_surface_relative_humidity(q_arr(i, j, k), c_smc_max, c_psi_sat,
+                                                               c_bb, t_arr(i, j, k));
             }
             out_arr(i, j, k, CanopyResistanceWithoutVPD) = r_c;
             out_arr(i, j, k, SoilResistance) = r_soil;
             out_arr(i, j, k, GroundRelativeHumidity) = rh_ground;
+            out_arr(i, j, k, VaporDeficitParameter) = c_vegetated ? c_hs : Real(0.0);
         });
     }
     return m_moisture[lev].get();
@@ -713,14 +799,44 @@ TwoStreamRadiation::write_checkpoint (int lev, const std::string& checkpointname
     }
     // The deep state evolves only with erf.radiation.seb_deep_prognostic_enable. The deep
     // temperature is also written when erf.radiation.seb_init_t_deep_from_file set it per
-    // column: the restart does not read the initial file again.
+    // column, and the deep moisture when erf.radiation.seb_init_soil_moisture_from_file
+    // did: the restart does not read the initial file again.
     if (seb_t_deep_is_state() && m_t_deep[lev]) {
         VisMF::Write(*m_t_deep[lev],
                      MultiFabFileFullPrefix(lev, checkpointname, "Level_", "TwoStream_TDeep"));
     }
-    if (m_rad->seb_deep_prognostic_enable && m_q_deep[lev]) {
+    if (seb_q_deep_is_state() && m_q_deep[lev]) {
         VisMF::Write(*m_q_deep[lev],
                      MultiFabFileFullPrefix(lev, checkpointname, "Level_", "TwoStream_QDeep"));
+    }
+    // The shortwave down at the surface that the canopy resistance reads
+    // (seb_surface_moisture). The surface layer forms the resistance before the step's sweep,
+    // from the net shortwave and the albedo of the previous step, and neither is part of the
+    // state above; without this a restarted run would take seb_sw_flux_default for one step.
+    // The down flux is written, not the albedo, since the albedo maps are applied again at
+    // the start of a run (ERF::init_seb_surface_maps) and would replace a snow-covered one.
+    if (canopy_reads_shortwave() && m_sw_flux_sfc[lev] && m_alb_sw[lev]) {
+        const MultiFab& net = *m_sw_flux_sfc[lev];
+        const MultiFab& alb = *m_alb_sw[lev];
+        MultiFab down(net.boxArray(), net.DistributionMap(), 1, 0);
+        const MultiFab* restored = m_sw_down_restart[lev].get();
+#ifdef _OPENMP
+#pragma omp parallel if (Gpu::notInLaunchRegion())
+#endif
+        for (MFIter mfi(down, TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+            const Box& bx = mfi.tilebox();
+            const auto d = down.array(mfi);
+            const auto n = net.const_array(mfi);
+            const auto a = alb.const_array(mfi);
+            const auto r = restored ? restored->const_array(mfi) : Array4<const Real>{};
+            // The same expression as seb_surface_moisture, so a restart reads the same value
+            ParallelFor(bx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+            {
+                d(i, j, k) = r ? r(i, j, k)
+                           : ((a(i, j, k) < Real(1.0)) ? n(i, j, k) / (Real(1.0) - a(i, j, k)) : Real(0.0));
+            });
+        }
+        VisMF::Write(down, MultiFabFileFullPrefix(lev, checkpointname, "Level_", "TwoStream_SWDown"));
     }
     m_hydro.write_checkpoint(lev, checkpointname);
     m_snow.write_checkpoint(lev, checkpointname);
@@ -783,6 +899,12 @@ TwoStreamRadiation::read_checkpoint (int lev, const std::string& restart_chkfile
                 amrex::Print() << "NOTE: the checkpoint has no " << deep_names[n]
                                << "; the deep temperature is the checkpoint's and "
                                   "erf.radiation.seb_q_deep_default starts the deep moisture\n";
+            } else if (deep[n] && lev == 0 && n == 0 && amrex::FileExists(
+                           MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", deep_names[1]) + "_H")) {
+                // Written with seb_init_soil_moisture_from_file and without the reservoir
+                amrex::Print() << "NOTE: the checkpoint has no " << deep_names[n]
+                               << "; erf.radiation.seb_t_deep_default starts the deep "
+                                  "temperature and the deep moisture is the checkpoint's\n";
             } else if (deep[n] && lev == 0) {
                 amrex::Print() << "NOTE: the checkpoint has no " << deep_names[n]
                                << "; erf.radiation.seb_t_deep_default and seb_q_deep_default "
@@ -796,6 +918,46 @@ TwoStreamRadiation::read_checkpoint (int lev, const std::string& restart_chkfile
                           "erf.radiation.seb_init_t_deep_from_file is set, and the deep "
                           "temperature is erf.radiation.seb_t_deep_default in every column\n";
     }
+    // The deep moisture that erf.radiation.seb_init_soil_moisture_from_file set per column,
+    // without the deep reservoir (with it the loop above read the field). A checkpoint
+    // without it was written by a run whose deep moisture was
+    // erf.radiation.seb_q_deep_default in every column, so that value continues that run.
+    const std::string qdeep_name =
+        MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", "TwoStream_QDeep");
+    if (seb_q_deep_is_state() && !m_rad->seb_deep_prognostic_enable) {
+        if (m_q_deep[lev] && amrex::FileExists(qdeep_name + "_H")) {
+            erf_checkpoint::read_checkpoint_multifab(*m_q_deep[lev], qdeep_name, 0, 0, 1,
+                                                     m_q_deep[lev]->nGrowVect(), true, period);
+        } else if (m_q_deep[lev] && lev == 0) {
+            amrex::Print() << "NOTE: the checkpoint has no TwoStream_QDeep: "
+                              "erf.radiation.seb_init_soil_moisture_from_file is not used on "
+                              "this restart and the deep moisture is "
+                              "erf.radiation.seb_q_deep_default = "
+                           << m_rad->seb_q_deep_default << " in every column\n";
+        }
+    } else if (!seb_q_deep_is_state() && lev == 0 && amrex::FileExists(qdeep_name + "_H")) {
+        amrex::Print() << "NOTE: the checkpoint holds TwoStream_QDeep, which is not read: "
+                          "neither erf.radiation.seb_deep_prognostic_enable nor "
+                          "erf.radiation.seb_init_soil_moisture_from_file is set, and the "
+                          "deep moisture is erf.radiation.seb_q_deep_default in every column\n";
+    }
+    // The shortwave down the canopy resistance read in the step before the checkpoint
+    // (see write_checkpoint). It is used until the first call of advance; a checkpoint
+    // without it leaves the net shortwave and the albedo of define_level, as before.
+    const std::string swdown_name =
+        MultiFabFileFullPrefix(lev, restart_chkfile, "Level_", "TwoStream_SWDown");
+    m_sw_down_restart[lev].reset();
+    if (canopy_reads_shortwave() && m_sw_flux_sfc[lev] && amrex::FileExists(swdown_name + "_H")) {
+        m_sw_down_restart[lev] = std::make_unique<MultiFab>(m_sw_flux_sfc[lev]->boxArray(),
+                                                            m_sw_flux_sfc[lev]->DistributionMap(), 1, 0);
+        erf_checkpoint::read_checkpoint_multifab(*m_sw_down_restart[lev], swdown_name, 0, 0, 1,
+                                                 IntVect(0), false, period);
+    } else if (canopy_reads_shortwave() && m_sw_flux_sfc[lev] && lev == 0) {
+        amrex::Print() << "NOTE: the checkpoint has no TwoStream_SWDown: until the first "
+                          "radiation step the canopy resistance reads "
+                          "erf.radiation.seb_sw_flux_default = " << m_rad->seb_sw_flux_default
+                       << " W/m^2, so this restart does not continue the run bit for bit\n";
+    }
     m_hydro.read_checkpoint(lev, restart_chkfile, period);
     m_snow.read_checkpoint(lev, restart_chkfile, period);
 }
@@ -808,9 +970,9 @@ TwoStreamRadiation::seb_prognostic_fields (int lev)
     out.push_back(m_t_sfc[lev].get());
     out.push_back(m_q_sfc[lev].get());
     // The deep temperature is carried when it evolves and when it was set per column from
-    // the initial file (seb_t_deep_is_state); the deep moisture only when it evolves.
+    // the initial file (seb_t_deep_is_state); so is the deep moisture (seb_q_deep_is_state).
     if (seb_t_deep_is_state()) { out.push_back(m_t_deep[lev].get()); }
-    if (m_rad->seb_deep_prognostic_enable) { out.push_back(m_q_deep[lev].get()); }
+    if (seb_q_deep_is_state()) { out.push_back(m_q_deep[lev].get()); }
     if (m_hydro.totals(lev)) { out.push_back(m_hydro.totals(lev)); }
     if (m_snow.defined(lev)) {
         out.push_back(m_snow.swe(lev));
@@ -850,12 +1012,27 @@ TwoStreamRadiation::force_restore_soil (int lev) const
     v.rain_rate = m_precip.rate(lev);
     v.d_s  = rc.seb_moisture_layer_depth_m;
     v.deep = rc.seb_deep_prognostic_enable;
-    v.d_2  = v.deep ? rc.seb_deep_layer_depth_m : Real(0.0);
+    v.d_2  = v.deep ? rc.seb_deep_layer_depth_m : Real(0.0);  // 0 also when the depth only averages the file's SMOIS
     v.porosity = (rc.seb_soil_porosity > 0.0) ? rc.seb_soil_porosity
                : (rc.seb_soil_type != 0 ? noahmp_soil_params(rc.seb_soil_type)->smc_max : Real(-1.0));
     v.fc   = rc.seb_soil_moisture_fc;
     v.wilt = rc.seb_soil_moisture_wilt;
     return v;
+}
+
+void
+TwoStreamRadiation::apply_surface_maps (int lev, const SEBSurfaceMaps& surface_maps)
+{
+    if (!active() || !m_rad->seb_enable) { return; }
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(lev >= 0 && lev < static_cast<int>(m_alb_sw.size()) &&
+                                     m_alb_sw[lev] && m_emiss_lw[lev],
+        "TwoStreamRadiation::apply_surface_maps called on a level define_level has not built");
+    if (surface_maps.albedo) {
+        seb_apply_surface_map(*m_alb_sw[lev], *surface_maps.albedo, "albedo");
+    }
+    if (surface_maps.emissivity) {
+        seb_apply_surface_map(*m_emiss_lw[lev], *surface_maps.emissivity, "emissivity");
+    }
 }
 
 void
@@ -879,7 +1056,8 @@ TwoStreamRadiation::advance (int lev,
                              const MultiFab* lon_m,
                              double epoch_time,
                              bool have_datetime,
-                             const iMultiFab* land_mask)
+                             const iMultiFab* land_mask,
+                             const SEBSurfaceMaps& surface_maps)
 {
     BL_PROFILE("TwoStreamRadiation::advance()");
 
@@ -887,13 +1065,22 @@ TwoStreamRadiation::advance (int lev,
     if (!active()) { return; }
     const RadChoice& rad_choice = *m_rad;
 
+    // The checkpoint's shortwave down served the surface layer until now; from here the
+    // net shortwave and the albedo this call writes take over (see read_checkpoint).
+    if (lev < static_cast<int>(m_sw_down_restart.size())) { m_sw_down_restart[lev].reset(); }
+
     // A level on which no box holds a whole column has nothing for the sweep or the surface
     // state to work on; ERF::advance_radiation interpolates its fields from the parent
     // instead. Returning here covers the post-dycore call too, which comes from ERF::Advance
     // and does not test for it. Same test (rad_boxes_span_column) as level_needs_interpolation():
     // if the two tests disagreed, one of them would try to sweep a level the other had
     // already interpolated.
-    if (lev > 0 && !rad_boxes_span_column(cons_old.boxArray(), geom.Domain())) { return; }
+    //
+    // The exception is a nest on the ground (balance_on_nest()): no sweep runs there, but its
+    // ground balance does, on the parent's downwelling radiation that ERF hands it
+    // (nest_downwelling()) before the call ahead of the dycore.
+    const bool on_nest = lev > 0 && !rad_boxes_span_column(cons_old.boxArray(), geom.Domain());
+    if (on_nest && !balance_on_nest(lev, cons_old.boxArray(), geom.Domain())) { return; }
 
     // ---- Contract checks. Each of these would otherwise surface as a wrong
     // heating rate or an out-of-bounds read several routines away.
@@ -932,7 +1119,8 @@ TwoStreamRadiation::advance (int lev,
             "TwoStreamRadiation: the force-restore update needs a positive, finite dt_step");
     }
 
-    // The surface energy balance runs on every level that sweeps, each evolving its
+    // The surface energy balance runs on every level that sweeps, and on a nest on the
+    // ground (balance_on_nest()), each evolving its
     // own force-restore state.
     //
     // These fields are per level (see define_level), so two levels covering the same
@@ -943,7 +1131,8 @@ TwoStreamRadiation::advance (int lev,
     // advanced, so a coarse cell carries the mean of its fine children and the two
     // agree where they overlap.
     //
-    // A level that does not sweep has no fluxes of its own and returns earlier.
+    // A level that does not sweep returns earlier, unless it is a nest on the ground
+    // (balance_on_nest()), whose balance forms its net radiation from its parent's.
     //
     // NOTE for anyone resolving a merge here: the development side of this line still
     // carries `&& (lev == 0)`, the single-level restriction. Taking that side back --
@@ -1031,7 +1220,8 @@ TwoStreamRadiation::advance (int lev,
     // post-dycore call would sweep the same old state (vars_old is not
     // swapped until the next step), so it reuses the cached flux diagnostics
     // and only advances the surface-energy-balance state.
-    const bool do_sweep = (call_site != "post_dycore");
+    // A nest on the ground (on_nest) never sweeps.
+    const bool do_sweep = !on_nest && (call_site != "post_dycore");
 
     // One diagnostics writer per level for the life of the run, so the
     // header-written flag and the (step, call_site, time) duplicate guard carry
@@ -1122,6 +1312,13 @@ TwoStreamRadiation::advance (int lev,
 
         if (seb_active) {
             fill_or_copy_seb_field(m_alb_sw[lev].get(), lsm, lev, lsm_broadband_albedo_name, rad_choice.surface_albedo_sw);
+            // With erf.radiation.seb_albedo_from_file the file's albedo of each column
+            // replaces the one domain value just written. With the snow layer it is the
+            // snow-free ALBBCK (ERF requires it then), and the snow below blends onto it;
+            // without, it can be ALBEDO. ERF refuses the input with a land-surface model.
+            if (surface_maps.albedo) {
+                seb_apply_surface_map(*m_alb_sw[lev], *surface_maps.albedo, "albedo");
+            }
             // With the snow layer, the albedo of each column is the blend of the snow-free
             // value just written and the snow albedo (Douville et al. 1995, Eq. 8).
             if (rad_choice.seb_snow_enable && m_snow.defined(lev)) {
@@ -1139,6 +1336,10 @@ TwoStreamRadiation::advance (int lev,
                                     balance_mask);
             }
             fill_or_copy_seb_field(m_emiss_lw[lev].get(), lsm, lev, "sfc_emis", rad_choice.surface_emissivity_lw);
+            // With erf.radiation.seb_emissivity_from_file, the file's emissivity of each column.
+            if (surface_maps.emissivity) {
+                seb_apply_surface_map(*m_emiss_lw[lev], *surface_maps.emissivity, "emissivity");
+            }
 
             // In prognostic mode, do not seed this state from an LSM field.
             // The column sweep applies external-provider precedence directly,
@@ -1190,11 +1391,12 @@ TwoStreamRadiation::advance (int lev,
             // and total column water), so the reservoir values are the
             // scalar defaults. With erf.radiation.seb_deep_prognostic_enable they evolve
             // (ERF_ForceRestoreHydrology.H) and are left alone here. So is the deep
-            // temperature that erf.radiation.seb_init_t_deep_from_file set per column.
+            // temperature that erf.radiation.seb_init_t_deep_from_file set per column and
+            // the deep moisture that erf.radiation.seb_init_soil_moisture_from_file set.
             if (!seb_t_deep_is_state()) {
                 m_t_deep[lev]->setVal(rad_choice.seb_t_deep_default);
             }
-            if (!rad_choice.seb_deep_prognostic_enable) {
+            if (!seb_q_deep_is_state()) {
                 m_q_deep[lev]->setVal(rad_choice.seb_q_deep_default);
             }
         }
@@ -1413,6 +1615,13 @@ TwoStreamRadiation::advance (int lev,
                 k_solid_top = amrex::min(bx.bigEnd(2), (*m_solid[lev])[mfi].box().bigEnd(2));
             }
             if (keep_beam) { sw_beam_out = m_sw_beam_sfc[lev]->array(mfi); }
+            // For a nest on the ground below this level (surface_downwelling()): the beam,
+            // the diffuse shortwave and the longwave reaching the ground, after the blend.
+            // The total shortwave and the longwave down are the interface fluxes at the
+            // ground; the beam is the scratch's of each evaluation.
+            const bool keep_down = write_fluxes && m_sfc_down[lev];
+            Array4<amrex::Real> sfc_down_out;
+            if (keep_down) { sfc_down_out = m_sfc_down[lev]->array(mfi); }
             // For what the walls send to the ground (ground_walls_for_step()): the
             // longwave down at the ground and the ground's diffuse absorptance and emissivity.
             const bool keep_ground = keep_beam && takes_ground_walls(lev);
@@ -1532,6 +1741,12 @@ TwoStreamRadiation::advance (int lev,
                         &cos_zenith_col, keep_beam ? &sw_beam_clear : nullptr, roof_ptr);
 
                     // The scratch holds this evaluation's beam until the cloudy one overwrites it.
+                    // Selected before any arithmetic: with the shortwave off or the sun down
+                    // the scratch was never written (its signaling NaN must not be read).
+                    const bool lit_col = sw_on && cos_zenith_col > amrex::Real(0.0);
+                    const amrex::Real beam_down_clear = (keep_down && lit_col)
+                        ? scratch_arr(i, j, bx.smallEnd(2), TwoStreamScratch::F_DIR) : amrex::Real(0.0);
+                    amrex::Real beam_down_col = beam_down_clear;
                     if (supply_canopy) {
                         two_stream_canopy_beam(i, j, bx.smallEnd(2), m_canopy_top, scratch_arr,
                                                TwoStreamScratch::F_DIR, sw_on, cos_zenith_col,
@@ -1582,6 +1797,10 @@ TwoStreamRadiation::advance (int lev,
                                     cloud_fraction * lw_up_cloudy;
                         sw_beam_col = (1.0 - cloud_fraction) * sw_beam_clear +
                                       cloud_fraction * sw_beam_cloudy;
+                        const amrex::Real beam_down_cloudy = (keep_down && lit_col)
+                            ? scratch_arr(i, j, bx.smallEnd(2), TwoStreamScratch::F_DIR) : amrex::Real(0.0);
+                        beam_down_col = (1.0 - cloud_fraction) * beam_down_clear +
+                                        cloud_fraction * beam_down_cloudy;
                         max_heating_col = std::max(max_heating_clear, max_heating_cloudy);
                         if (supply_canopy) {
                             two_stream_canopy_beam(i, j, bx.smallEnd(2), m_canopy_top, scratch_arr,
@@ -1643,6 +1862,15 @@ TwoStreamRadiation::advance (int lev,
                     if (sw_flux_from_rad) sw_sfc_out(i, j, 0) = sw_flux_col;
                     if (keep_beam) sw_beam_out(i, j, 0) = sw_beam_col;
                     if (lw_flux_from_rad) lw_sfc_out(i, j, 0) = -lw_net_col;
+                    // What reaches the ground, for a nest below (after the blend above). The
+                    // diffuse part is the total less the beam, floored at zero against rounding.
+                    if (keep_down) {
+                        const int k_ground = bx.smallEnd(2);
+                        sfc_down_out(i, j, 0, SFC_DOWN_BEAM) = beam_down_col;
+                        sfc_down_out(i, j, 0, SFC_DOWN_DIFFUSE) =
+                            amrex::max(amrex::Real(0.0), rad_flux_clear_arr(i, j, k_ground, 1) - beam_down_col);
+                        sfc_down_out(i, j, 0, SFC_DOWN_LW) = rad_flux_clear_arr(i, j, k_ground, 3);
+                    }
 
                     // The land model's forcing, after the clear/cloudy blend above.
                     if (supply_land) {
@@ -1722,8 +1950,83 @@ TwoStreamRadiation::advance (int lev,
             if (supplies_canopy_forcing(lev)) { m_canopy_step[lev] = nstep; }
             // The shadow on the ground must be of this step too (see the update below).
             m_sweep_step[lev] = nstep;
+            // The downwelling at the ground is this sweep's (written only with the interface fluxes).
+            if (m_sfc_down[lev] && rad_fluxes != nullptr) { m_sfc_down_set[lev] = 1; }
         }
         } // do_sweep
+
+        // A nest on the ground (balance_on_nest()), before the dycore: its net radiation
+        // from the parent's downwelling that ERF just put in m_sfc_down (nest_downwelling())
+        // and the nest's own albedo, emissivity and skin (seb_nest_net_radiation()). The
+        // shortwave and the longwave each only when the balance takes it from the radiation;
+        // otherwise the field keeps the default or land-model value written above. Then the
+        // level's cached means say a balance step may follow (seb_radiation_ready below).
+        if (on_nest && seb_active && call_site == "pre_dycore") {
+            AMREX_ALWAYS_ASSERT_WITH_MESSAGE(!(sw_flux_from_rad || lw_flux_from_rad) || m_sfc_down[lev],
+                "TwoStreamRadiation: the ground balance of nest level " + std::to_string(lev) +
+                " takes the radiation, but the level keeps no downwelling field");
+            const amrex::Real sigma = stefan_boltzmann;
+            amrex::Real sw_sum = 0.0;
+            amrex::Real lw_sum = 0.0;
+            amrex::Long n_cols = 0;
+            if (sw_flux_from_rad || lw_flux_from_rad) {
+                ReduceOps<ReduceOpSum, ReduceOpSum> nest_ops;
+                ReduceData<amrex::Real, amrex::Real> nest_data(nest_ops);
+                using NestTuple = typename decltype(nest_data)::Type;
+                for (MFIter mfi(*m_sfc_down[lev]); mfi.isValid(); ++mfi) {
+                    const Box xy_box = makeSlab(mfi.validbox(), 2, 0);
+                    n_cols += xy_box.numPts();
+                    const auto down = m_sfc_down[lev]->const_array(mfi);
+                    // The albedo and emissivity in the sweep's order (a land model is excluded
+                    // on a nest): the surface model's fields where it gives them, else the
+                    // level's maps.
+                    const auto alb = (radiation_inputs.size() > 2 && radiation_inputs[2])
+                                   ? radiation_inputs[2]->const_array(mfi) : m_alb_sw[lev]->const_array(mfi);
+                    const auto emis = (radiation_inputs.size() > 1 && radiation_inputs[1])
+                                    ? radiation_inputs[1]->const_array(mfi) : m_emiss_lw[lev]->const_array(mfi);
+                    // The skin likewise: a surface model's where it gives one (the balance then
+                    // does not advance the level's own). Over water the balance does not run, and
+                    // the sweep would take the surface layer's temperature there; the nest takes
+                    // its own t_sfc, which only the level's mean in the flux record sees.
+                    const auto t_s = (radiation_inputs.size() > 0 && radiation_inputs[0])
+                                   ? radiation_inputs[0]->const_array(mfi) : m_t_sfc[lev]->const_array(mfi);
+                    const auto sw_out = sw_flux_from_rad ? m_sw_flux_sfc[lev]->array(mfi) : Array4<amrex::Real>{};
+                    const auto lw_out = lw_flux_from_rad ? m_lw_flux_sfc[lev]->array(mfi) : Array4<amrex::Real>{};
+                    const bool do_sw = sw_flux_from_rad;
+                    const bool do_lw = lw_flux_from_rad;
+                    nest_ops.eval(xy_box, nest_data,
+                        [=] AMREX_GPU_DEVICE (int i, int j, int) noexcept -> NestTuple {
+                            // The same albedo and emissivity the sweep would give this column.
+                            const amrex::Real alb_dir = resolve_surface_albedo_sw(i, j, &alb, ts_params, true);
+                            const amrex::Real alb_dif =
+                                resolve_surface_albedo_sw_diffuse(alb_dir, ts_params.surface_albedo_sw_diffuse);
+                            const amrex::Real eps = resolve_surface_emissivity_lw(i, j, &emis, ts_params, true);
+                            amrex::Real sw_net = 0.0;
+                            amrex::Real lw_net = 0.0;
+                            seb_nest_net_radiation(down(i, j, 0, SFC_DOWN_BEAM), down(i, j, 0, SFC_DOWN_DIFFUSE),
+                                                   down(i, j, 0, SFC_DOWN_LW), alb_dir, alb_dif, eps,
+                                                   t_s(i, j, 0), sigma, sw_net, lw_net);
+                            if (do_sw) { sw_out(i, j, 0) = sw_net; }
+                            if (do_lw) { lw_out(i, j, 0) = lw_net; }
+                            return {sw_net, lw_net};
+                        });
+                }
+                auto nest_tuple = nest_data.value(nest_ops);
+                sw_sum = amrex::get<0>(nest_tuple);
+                lw_sum = amrex::get<1>(nest_tuple);
+                amrex::Real sums[2] = {sw_sum, lw_sum};
+                ParallelDescriptor::ReduceRealSum(sums, 2);
+                sw_sum = sums[0];
+                lw_sum = sums[1];
+                ParallelDescriptor::ReduceLongSum(n_cols);
+            }
+            constexpr amrex::Real nan = std::numeric_limits<amrex::Real>::quiet_NaN();
+            const amrex::Real inv_n = (n_cols > 0) ? amrex::Real(1.0) / static_cast<amrex::Real>(n_cols) : nan;
+            // A nest has no top of the atmosphere and no heating of its own: those stay NaN.
+            // The net longwave is kept as the sweep keeps it, up minus down.
+            m_flux_diag[lev] = FluxDiag{true, sw_sum * inv_n, nan, nan, -lw_sum * inv_n, nan, nan};
+            if (m_sfc_down[lev]) { m_sfc_down_set[lev] = 1; }
+        }
 
         // The heating rates go straight into the RhoTheta source term, so a
         // non-finite value here becomes a non-finite state one step later.
@@ -1888,8 +2191,12 @@ TwoStreamRadiation::advance (int lev,
         // is the first step of a level built by interp_atmos_from_coarse, whose pre-dycore
         // sweep ERF::advance_radiation skips (the level's state is not yet consistent),
         // while this post-dycore call still arrives.
+        //
+        // A nest on the ground always waits for its call before the dycore, which ERF makes
+        // only when the nest's balance runs (ERF::seb_balance_runs(), which also asks the
+        // parent), so the two agree on which nests evolve a skin.
         const bool seb_radiation_ready = m_flux_diag[lev].valid ||
-                                         !(sw_flux_from_rad || lw_flux_from_rad);
+                                         (!on_nest && !(sw_flux_from_rad || lw_flux_from_rad));
         if (rad_choice.seb_prognostic_enable && seb_active &&
             call_site == "post_dycore" && seb_radiation_ready) {
             if (!has_external_surface_temperature) {
@@ -2139,6 +2446,11 @@ TwoStreamRadiation::advance (int lev,
         // domain-averaged value still equals the true single-column flux there.
         // True horizontal heterogeneity (e.g., patchy clouds varying by column)
         // remains deferred to future work.
+        if (on_nest) {
+            // A nest reports no rows, as before its balance ran: its radiation is its
+            // parent's, which that level reports.
+            return;
+        }
         if (do_sweep) {
             if (n_columns_total > 0) {
                 const amrex::Real inv_n = 1.0 / static_cast<amrex::Real>(n_columns_total);

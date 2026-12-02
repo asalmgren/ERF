@@ -15,6 +15,21 @@
 class ERF;
 
 /**
+ * @brief Where the coupler finds the surface pressure of a step
+ *        (FloodForcing::surface_pressure_k0), on the flood grid's level
+ *
+ * Read only when the engine asks for the pressure
+ * (FloodEngine::wants_surface_pressure); cons is then required.
+ */
+struct FloodSurfacePressureSources
+{
+    const amrex::MultiFab* cons     = nullptr;  ///< Conserved state after the dycore and microphysics
+    const amrex::MultiFab* z_nd     = nullptr;  ///< Nodal height of the mesh [m], or nullptr for a flat mesh
+    const amrex::MultiFab* z_sfc_nd = nullptr;  ///< Nodal height of the ground [m]; required with z_nd
+    bool                   moist    = false;    ///< The state carries water vapor in RhoQ1_comp
+};
+
+/**
  * @file ERF_FloodCoupler.H
  * @brief The atmosphere side of the flood coupling, shared by every flood engine
  *
@@ -24,7 +39,8 @@ class ERF;
  *   the level it refines (erf.flood.anchor_level);
  * - keeps the microphysics surface precipitation accumulation it saw last, and
  *   each step of that level hands the engine the change since then (liquid and
- *   frozen), with the wind after the dycore (FloodForcing);
+ *   frozen), with the wind after the dycore and, when the engine asks for
+ *   it, the surface pressure (FloodForcing);
  * - writes the engine's fields into the ERF plotfile on request;
  * - records the flood grid in the checkpoint and refuses a restart onto
  *   another one.
@@ -100,17 +116,22 @@ public:
      * @param[in] xvel, yvel      Face velocities after the dycore [m/s]
      * @param[in] z_phys_cc       Cell-center height of the level [m]
      * @param[in] precip_sources  The microphysics surface precipitation accumulators of the level
+     * @param[in] pres_sources    The state and heights the surface pressure is computed from
+     *                            (read only when the engine asks for the pressure)
      */
     void advance (double time, double dt,
                   const amrex::MultiFab& xvel, const amrex::MultiFab& yvel,
                   const amrex::MultiFab& z_phys_cc,
-                  const SurfacePrecipAccumulationSources& precip_sources);
+                  const SurfacePrecipAccumulationSources& precip_sources,
+                  const FloodSurfacePressureSources& pres_sources = {});
 
     /**
      * @brief Write the flood to a checkpoint: the engine's state
      *        (FloodEngine::write_checkpoint), then the flood grid's level,
      *        ratio and region in checkpointname/Level_<lev>/FloodGrid, and the
-     *        precipitation reference in Level_<lev>/FloodPrecipRef
+     *        precipitation reference in Level_<lev>/FloodPrecipRef, or in
+     *        Level_<lev>/FloodPrecipRefIce for a scheme whose cloud ice counts as
+     *        frozen (SurfacePrecipAccumulationSources::rest_is_frozen)
      */
     void write_checkpoint (const std::string& checkpointname) const;
 
@@ -189,6 +210,12 @@ private:
     /// Liquid (0) and frozen (1) accumulation [kg/m2] at the end of the last
     /// step, on m_ba_cols; null until set_precip_reference()
     std::unique_ptr<amrex::MultiFab> m_precip_prev;
+    /// The sources' rest_is_frozen at set_precip_reference(): which split the reference holds
+    bool m_precip_rest_frozen = false;
+
+    /// The checkpoint name of the reference. Before the cloud ice of WSM6 and WDM6
+    /// counted as frozen, their reference had it in the liquid part, under FloodPrecipRef.
+    std::string precip_ref_name () const { return m_precip_rest_frozen ? "FloodPrecipRefIce" : "FloodPrecipRef"; }
 
     std::vector<std::string> m_plot_var_names;
 };

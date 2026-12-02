@@ -17,6 +17,7 @@ using namespace amrex;
 void Kessler::AdvanceKessler (const SolverChoice &solverChoice)
 {
     bool do_cond = m_do_cond;
+    const SatMethod sat_method = solverChoice.saturation_method;
     auto tabs    = mic_fab_vars[MicVar_Kess::tabs];
     auto domain  = m_geom.Domain();
     int k_lo = domain.smallEnd(2);
@@ -35,6 +36,9 @@ void Kessler::AdvanceKessler (const SolverChoice &solverChoice)
         //       would apply the vertical metric twice.
         Real coef = dtn * m_geom.InvCellSize(2);
 
+#ifdef _OPENMP
+#pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
+#endif
         for ( MFIter mfi(*tabs,TilingIfNotGPU()); mfi.isValid(); ++mfi) {
             auto qv_array    = mic_fab_vars[MicVar_Kess::qv]->array(mfi);
             auto qc_array    = mic_fab_vars[MicVar_Kess::qcl]->array(mfi);
@@ -58,8 +62,7 @@ void Kessler::AdvanceKessler (const SolverChoice &solverChoice)
                 Real qsat_local, dtqsat_local;
                 Real pressure = pres_array(i,j,k);
                 // Kessler stores pressure in mbar / hPa for the qsat helpers.
-                erf_qsatw(tabs_array(i,j,k), pressure, qsat_local);
-                erf_dtqsatw(tabs_array(i,j,k), pressure, dtqsat_local);
+                erf_qsatw_dtqsatw(tabs_array(i,j,k), pressure, qsat_local, dtqsat_local, sat_method);
 
                 if (qsat_local <= Real(0)) {
                     amrex::Warning("qsat computed as non-positive; setting to Real(0)!");
@@ -93,6 +96,9 @@ void Kessler::AdvanceKessler (const SolverChoice &solverChoice)
             });
         }
 
+#ifdef _OPENMP
+#pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
+#endif
         for ( MFIter mfi(fz, TilingIfNotGPU()); mfi.isValid(); ++mfi ){
             auto rho_array = mic_fab_vars[MicVar_Kess::rho]->array(mfi);
             auto qp_array  = mic_fab_vars[MicVar_Kess::qp]->array(mfi);
@@ -200,6 +206,9 @@ void Kessler::AdvanceKessler (const SolverChoice &solverChoice)
             // shared z face see different donor values and the column budget does not close.
             mic_fab_vars[MicVar_Kess::qp]->FillBoundary(m_geom.periodicity());
 
+#ifdef _OPENMP
+#pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
+#endif
             for ( MFIter mfi(*tabs, TileNoZ()); mfi.isValid(); ++mfi ){
                 auto rho_array = mic_fab_vars[MicVar_Kess::rho]->array(mfi);
                 auto qp_array  = mic_fab_vars[MicVar_Kess::qp]->array(mfi);
@@ -290,6 +299,9 @@ void Kessler::AdvanceKessler (const SolverChoice &solverChoice)
 
     if (solverChoice.moisture_type == MoistureType::Kessler_NoRain) {
         if (!do_cond) { return; }
+#ifdef _OPENMP
+#pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
+#endif
         for ( MFIter mfi(*tabs,TilingIfNotGPU()); mfi.isValid(); ++mfi) {
             auto qv_array    = mic_fab_vars[MicVar_Kess::qv]->array(mfi);
             auto qc_array    = mic_fab_vars[MicVar_Kess::qcl]->array(mfi);
@@ -310,8 +322,7 @@ void Kessler::AdvanceKessler (const SolverChoice &solverChoice)
 
                 Real pressure = pres_array(i,j,k);
                 // Kessler stores pressure in mbar / hPa for the qsat helpers.
-                erf_qsatw(tabs_array(i,j,k), pressure, qsat);
-                erf_dtqsatw(tabs_array(i,j,k), pressure, dtqsat);
+                erf_qsatw_dtqsatw(tabs_array(i,j,k), pressure, qsat, dtqsat, sat_method);
 
                 const KesslerSaturationAdjustment saturation_adjustment =
                     kessler_saturation_adjustment(qv_array(i,j,k), qc_array(i,j,k), qsat, dtqsat,

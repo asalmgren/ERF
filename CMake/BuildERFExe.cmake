@@ -160,10 +160,25 @@ function(build_erf_lib erf_lib_name)
   endif()
 
   ########################### RRTMGP #################################
+  # RRTMGP radiation with its AMReX backend (erf.rrtmgp_backend = amrex), which uses
+  # neither Kokkos nor the RRTMGP library, only netCDF to read the lookup tables
+  if(ERF_ENABLE_NETCDF)
+    target_sources(${erf_lib_name} PRIVATE
+                   ${SRC_DIR}/Radiation/RRTMGP/ERF_Radiation.cpp
+                   ${SRC_DIR}/Radiation/RRTMGP/ERF_RRTMGP_Backend.cpp
+                   ${SRC_DIR}/Radiation/RRTMGP/ERF_RRTMGP_AMReXBackend.cpp
+                   ${SRC_DIR}/Radiation/RRTMGP/ERF_RRTMGP_AMReXLoad.cpp
+                  )
+    target_include_directories(${erf_lib_name} PUBLIC
+                               $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/Source/Radiation/RRTMGP>
+                              )
+  endif()
+
+  # Its Kokkos backend (erf.rrtmgp_backend = kokkos or both): the RRTMGP library
   if(ERF_ENABLE_RRTMGP)
     set(RRTMGP_ERF_SOURCES
         ${SRC_DIR}/Radiation/RRTMGP/ERF_RRTMGP_Interface.cpp
-        ${SRC_DIR}/Radiation/RRTMGP/ERF_Radiation.cpp
+        ${SRC_DIR}/Radiation/RRTMGP/ERF_RRTMGP_KokkosBackend.cpp
         ${PROJECT_SOURCE_DIR}/Submodules/RRTMGP/cpp/rrtmgp/mo_rrtmgp_util_reorder.cpp
         ${PROJECT_SOURCE_DIR}/Submodules/RRTMGP/cpp/rrtmgp/kernels/mo_gas_optics_kernels.cpp
         ${PROJECT_SOURCE_DIR}/Submodules/RRTMGP/cpp/rte/expand_and_transpose.cpp
@@ -179,9 +194,6 @@ function(build_erf_lib erf_lib_name)
     # RRTMGP is third-party code. Mark only its include directories as SYSTEM
     # so warnings from its headers do not leak into ordinary ERF translation
     # units that include ERF.H.
-    target_include_directories(${erf_lib_name} PUBLIC
-                               $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/Source/Radiation/RRTMGP>
-                              )
     target_include_directories(${erf_lib_name} SYSTEM PUBLIC
                                $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/Submodules/RRTMGP/cpp>
                                $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/Submodules/RRTMGP/cpp/rrtmgp>
@@ -283,6 +295,18 @@ function(build_erf_lib erf_lib_name)
       ${SRC_DIR}/WindFarmParametrization/GeneralActuatorDisk/ERF_AdvanceGeneralAD.cpp
     )
     target_compile_definitions(${erf_lib_name} PUBLIC ERF_USE_WINDFARM)
+  endif()
+
+  if(ERF_ENABLE_FIRE OR ERF_ENABLE_FLOOD)
+    # The surface-coupling layer the fire and the flood couplings share: the 2D
+    # grid over one level, its maps to the columns, the engine registry, the
+    # common inputs and start-up checks
+    target_sources(${erf_lib_name} PRIVATE
+      ${SRC_DIR}/SurfaceCoupling/ERF_SurfaceCouplingParams.cpp
+      ${SRC_DIR}/SurfaceCoupling/ERF_SurfaceGrid.cpp
+      ${SRC_DIR}/SurfaceCoupling/ERF_SurfacePrerequisites.cpp
+    )
+    target_include_directories(${erf_lib_name} PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/Source/SurfaceCoupling>)
   endif()
 
   if(ERF_ENABLE_FIRE)
@@ -488,7 +512,7 @@ function(build_erf_lib erf_lib_name)
        ${SRC_DIR}/BoundaryConditions/ERF_PhysBCFunct.cpp
        ${SRC_DIR}/BoundaryConditions/ERF_BoundaryConditionsInflowProfile.cpp
        ${SRC_DIR}/BoundaryConditions/ERF_InflowProfile.cpp
-       ${SRC_DIR}/Coupling/ERF_ReadWaves.cpp
+       ${SRC_DIR}/Coupling/ERF_WaveCoupling.cpp
        ${SRC_DIR}/Diffusion/ERF_DiffusionSrcForMom.cpp
        ${SRC_DIR}/Diffusion/ERF_DiffusionSrcForMom_EB.cpp
        ${SRC_DIR}/Diffusion/ERF_DiffusionSrcForState_N.cpp
@@ -522,6 +546,7 @@ function(build_erf_lib erf_lib_name)
        ${SRC_DIR}/Initialization/ERF_InitGeowind.cpp
        ${SRC_DIR}/Initialization/ERF_InitRayleigh.cpp
        ${SRC_DIR}/Initialization/ERF_RebuildBaseState.cpp
+       ${SRC_DIR}/Initialization/ERF_NestedBaseState.cpp
        ${SRC_DIR}/Initialization/ERF_InitSponge.cpp
        ${SRC_DIR}/Initialization/ERF_Init1D.cpp
        ${SRC_DIR}/Initialization/ERF_InitTurbPert.cpp
@@ -630,6 +655,9 @@ function(build_erf_lib erf_lib_name)
        ${SRC_DIR}/Radiation/TwoStream/ERF_TwoStreamRadiation.cpp
        ${SRC_DIR}/Radiation/TwoStream/ERF_SEBTurbulentFlux.cpp
        ${SRC_DIR}/Radiation/TwoStream/ERF_SEBSkinInit.cpp
+       ${SRC_DIR}/Radiation/TwoStream/ERF_SEBSoilInit.cpp
+       ${SRC_DIR}/Radiation/TwoStream/ERF_SEBSurfaceMaps.cpp
+       ${SRC_DIR}/Radiation/TwoStream/ERF_SEBTypeMaps.cpp
        ${SRC_DIR}/Radiation/TwoStream/ERF_ForceRestoreHydrologyState.cpp
        ${SRC_DIR}/Radiation/TwoStream/ERF_ForceRestorePrecipRate.cpp
        ${SRC_DIR}/Radiation/TwoStream/ERF_ForceRestoreSnowState.cpp
@@ -674,6 +702,7 @@ function(build_erf_lib erf_lib_name)
        ${SRC_DIR}/Utils/ERF_ChopGrids.cpp
        ${SRC_DIR}/Utils/ERF_ColumnBands.cpp
        ${SRC_DIR}/Utils/ERF_LatLonMap.cpp
+       ${SRC_DIR}/Utils/ERF_SurfacePressure.cpp
        ${SRC_DIR}/Utils/ERF_TerrainSurfaceSlab.cpp
        ${SRC_DIR}/Utils/ERF_TerrainFileChecks.cpp
        ${SRC_DIR}/Utils/ERF_ConvertForProjection.cpp

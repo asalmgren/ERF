@@ -24,6 +24,7 @@
 #include "ERF_ShocTransportStruct.H"
 #include "ERF_CanopyTurbStruct.H"
 #include "ERF_MOSTUtils.H"
+#include "ERF_SaturationUtils.H"
 
 /**
  * Enum of possible plotfile types.
@@ -815,6 +816,12 @@ struct SolverChoice {
 
         pp.query_enum_case_insensitive("moisture_model",moisture_type);
 
+        // Saturation vapor pressure correlation used throughout ERF. Morrison, WSM6
+        // and WDM6 keep their own correlations (and their Fortran agreement) unless
+        // override_native_saturation is set.
+        pp.query_enum_case_insensitive("saturation_method",saturation_method);
+        pp.queryAdd("override_native_saturation",override_native_saturation);
+
 #ifdef ERF_SBM_AMR_QUALIFICATION
         pp.queryAdd("sbm_amr_qualification_test", sbm_amr_qualification_test);
         pp.queryAdd("sbm_amr_qualification_expect_zero_flow",
@@ -888,6 +895,8 @@ struct SolverChoice {
             pp.queryAdd("sbm_particle_mixing", sbm_particle_mixing);
             pp.queryAdd("sbm_particle_mixing_kh", sbm_particle_mixing_kh);
             pp.queryAdd("sbm_particle_mixing_kv", sbm_particle_mixing_kv);
+            pp.queryAdd("sbm_particle_mixing_terrain_qualification",
+                        sbm_particle_mixing_terrain_qualification);
 
             if (sbm_nbins < 2 || (sbm_moment_mode != 1 && sbm_moment_mode != 2)) {
                 amrex::Error("SBM requires sbm_nbins >= 2 and sbm_moment_mode equal to 1 or 2");
@@ -1004,11 +1013,12 @@ struct SolverChoice {
         rad_type = RadiationType::None; // Default
         pp.query_enum_case_insensitive("radiation_model", rad_type);
 
-        // Verify that radiation model cannot be RRTMGP if ERF was not compiled with RRTMGP
-#ifndef ERF_USE_RRTMGP
+        // RRTMGP radiation reads its lookup tables with netCDF. Its AMReX backend needs
+        // nothing else; its Kokkos backend also needs USE_RRTMGP (see ERF_RRTMGP_Backend.H)
+#ifndef ERF_USE_NETCDF
         if (rad_type == RadiationType::RRTMGP)
         {
-            amrex::Error("ERF was not compiled with RRTMGP enabled!");
+            amrex::Error("RRTMGP radiation needs ERF compiled with netCDF (USE_NETCDF=TRUE)");
         }
 #endif
 
@@ -1610,7 +1620,7 @@ struct SolverChoice {
                     amrex::Abort("erf.if_surf_moist_flux and erf.if_surf_moist: give one surface moisture condition, not both");
                 }
                 if (moisture_indices.qv == MoistureComponentIndices::absent) {
-                    amrex::Abort("erf.if_surf_moist_flux / erf.if_surf_moist need a moisture model that carries water vapour "
+                    amrex::Abort("erf.if_surf_moist_flux / erf.if_surf_moist need a moisture model that carries water vapor "
                                  "(erf.moisture_model)");
                 }
                 if (!(std::abs(if_surf_moist_flux) <= amrex::Real(0.01))) {
@@ -1618,7 +1628,7 @@ struct SolverChoice {
                                  "0.0001 is a strong evaporation)");
                 }
                 if (moist_surf_set && !(if_surf_moist <= amrex::Real(0.1))) {
-                    amrex::Abort("erf.if_surf_moist must be in [0, 0.1] kg/kg (a surface water vapour mixing ratio)");
+                    amrex::Abort("erf.if_surf_moist must be in [0, 0.1] kg/kg (a surface water vapor mixing ratio)");
                 }
             }
         }
@@ -1984,7 +1994,7 @@ struct SolverChoice {
             // the moist TKE buoyancy of the k-eqn RANS reads the water vapor and its flux
             if (turbChoice[lev].rans_moist_buoyancy &&
                 moisture_indices.qv == MoistureComponentIndices::absent) {
-                amrex::Abort("erf.rans_moist_buoyancy needs a moisture model that carries water vapour "
+                amrex::Abort("erf.rans_moist_buoyancy needs a moisture model that carries water vapor "
                              "(erf.moisture_model; level " + std::to_string(lev) + ")");
             }
             // the log-consistent shear of the k-eqn RANS assumes the log law of the ground below
@@ -2047,6 +2057,19 @@ struct SolverChoice {
         // erf.radiation_model = TwoStream selects the two-stream model; its
         // erf.radiation.* sub-options are read only then.
         radChoice.init_params(rad_type == RadiationType::TwoStream, pp_prefix);
+        // The soil and land-use categories per column from the file feed the two-stream
+        // balance's surface moisture. A land-surface or urban model owns the surface, and
+        // the balance does not supply the surface's moisture then. Checked here, before any
+        // level is made: the land model reads the initial file when the level is made, and
+        // would stop first on the soil fields it needs.
+        if ((radChoice.seb_soil_type_from_file || radChoice.seb_vegetation_type_from_file) &&
+            (lsm_type != LandSurfaceType::None || urban_type != UrbanType::None)) {
+            amrex::Abort(std::string("erf.radiation.seb_") +
+                         (radChoice.seb_soil_type_from_file ? "soil" : "vegetation") +
+                         "_type_from_file = true cannot be used with a land-surface, urban "
+                         "or surface model: it owns the surface, and the two-stream balance "
+                         "does not supply the surface's moisture");
+        }
         if (rad_type == RadiationType::RRTMGP) {
             rrtmgpSolarChoice.read(pp_prefix);
         }
@@ -2832,6 +2855,11 @@ struct SolverChoice {
         } else {
             amrex::Print() << "Moisture Model: None" << std::endl;
         }
+        amrex::Print() << "Saturation Method: " << amrex::getEnumNameString(saturation_method);
+        if (override_native_saturation) {
+            amrex::Print() << " (overrides the Morrison/WSM6/WDM6 correlations)";
+        }
+        amrex::Print() << std::endl;
 
         if (terrain_type == TerrainType::StaticFittedMesh) {
             amrex::Print() << "Terrain Type: StaticFittedMesh" << std::endl;
@@ -3015,6 +3043,16 @@ struct SolverChoice {
 
     inline static
     MeshType mesh_type = MeshType::ConstantDz;
+
+    // Saturation vapor pressure correlation (erf.saturation_method). Static so
+    // that code without a SolverChoice in scope can read it on the host; copy it
+    // to a local before capturing it in a GPU kernel.
+    inline static
+    SatMethod saturation_method = SatMethod::Flatau;
+
+    // Let saturation_method replace the native Morrison/WSM6/WDM6 correlations
+    inline static
+    bool override_native_saturation = false;
 
     /**
      * @brief Override the globally selected mesh type.
@@ -3278,6 +3316,19 @@ struct SolverChoice {
                dampingChoice.rayleigh_damping_type == RayleighDampingType::FastExplicit;
     }
 
+    // Whether the vertical pressure gradient on level lev, in the slow and the fast terms, uses
+    // the distance between the cell centers z_phys_cc rather than dz.  Always on a mesh other
+    // than ConstantDz; on a ConstantDz mesh only where the base state is nested
+    // (ERF::build_nested_base_state sets zcc_vertical_metric_lev), since its cell centers are
+    // then placed to hold the base state in balance and are no longer dz apart.
+    [[nodiscard]] bool zcc_vertical_metric (int lev) const noexcept
+    {
+        if (mesh_type != MeshType::ConstantDz) { return true; }
+        return lev >= 0 && lev < static_cast<int>(zcc_vertical_metric_lev.size()) &&
+               zcc_vertical_metric_lev[lev] != 0;
+    }
+    amrex::Vector<int> zcc_vertical_metric_lev;
+
     // Implicit Rayleigh damping of w in the substeps (FastImplicit with erf.rayleigh_damp_W).
     // It replaces the explicit w damping, which is then applied on neither step.
     [[nodiscard]] bool rayleigh_implicit_w (int lev) const noexcept
@@ -3460,6 +3511,9 @@ struct SolverChoice {
     std::string sbm_particle_mixing{"None"};
     amrex::Real sbm_particle_mixing_kh{0};
     amrex::Real sbm_particle_mixing_kv{0};
+    // Qualification only: particle mixing on a terrain-fitted mesh, which has
+    // not passed its release gates.
+    bool sbm_particle_mixing_terrain_qualification{false};
     WindFarmType windfarm_type;
     WindFarmLocType windfarm_loc_type;
     LandSurfaceType lsm_type;

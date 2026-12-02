@@ -18,6 +18,8 @@
 #include <ERF_TwoStreamCanopyForcing.H>
 #include <ERF_ForceRestoreHydrologyState.H>
 #include <ERF_ForceRestoreSnowState.H>
+#include <ERF_SEBSurfaceMaps.H>
+#include <ERF_SEBTypeMaps.H>
 #include <ERF_SurfacePrecipitation.H>
 
 /**
@@ -178,7 +180,35 @@ public:
                   const amrex::MultiFab* lon_m,
                   double epoch_time,
                   bool have_datetime,
-                  const amrex::iMultiFab* land_mask = nullptr);
+                  const amrex::iMultiFab* land_mask = nullptr,
+                  const SEBSurfaceMaps& surface_maps = {});
+
+    /**
+     * @brief Copy the maps of @p lev over the ground's albedo and emissivity
+     * (erf.radiation.seb_albedo_from_file, erf.radiation.seb_emissivity_from_file).
+     *
+     * advance() does this each time it fills the two fields, from the maps it is handed,
+     * so the fields follow a regrid and a restart with no state of their own. ERF calls
+     * this as well at the start and after a regrid made or moved the level, where
+     * define_level has just written the one value of the inputs: the fields then hold the
+     * maps before the next sweep (the output of step 0, the surface layer's read after a
+     * regrid, a level that takes its radiation from its parent). A null map leaves that
+     * field as it is.
+     */
+    void apply_surface_maps (int lev, const SEBSurfaceMaps& surface_maps);
+
+    /**
+     * @brief The ground's shortwave albedo [1] and longwave emissivity [1] of @p lev as
+     * the two-stream model holds them, or nullptr without the balance. Read-only: for
+     * output. Before the first sweep of a level: the one domain value or the file's map;
+     * after it, with erf.radiation.seb_snow_enable, the albedo includes the snow.
+     */
+    [[nodiscard]] const amrex::MultiFab* seb_albedo (int lev) const {
+        return (active() && m_rad->seb_enable && lev < static_cast<int>(m_alb_sw.size())) ? m_alb_sw[lev].get() : nullptr;
+    }
+    [[nodiscard]] const amrex::MultiFab* seb_emissivity (int lev) const {
+        return (active() && m_rad->seb_enable && lev < static_cast<int>(m_emiss_lw.size())) ? m_emiss_lw[lev].get() : nullptr;
+    }
 
     /**
      * @brief The prognostic surface state of one level, or nullptr when the SEB is
@@ -215,15 +245,40 @@ public:
      * erf_surface_moisture::Component: the soil-water factor (seb_moisture_availability
      * of the current q_s); with erf.radiation.seb_soil_type, the bare-soil resistance and
      * the relative humidity of its pore air at the skin temperature; and
-     * with erf.radiation.seb_vegetation_type as well, the vegetated fraction and the canopy
+     * with erf.radiation.seb_vegetation_type as well, the vegetated fraction, the canopy
      * resistance without its vapor-deficit factor (from the net shortwave the balance
      * holds divided by (1 - surface albedo) -- the sweep's with seb_use_radiation_fluxes,
-     * seb_sw_flux_default otherwise -- and the skin temperature). Absent pieces are a
-     * fraction of 0 and resistances of 1e6 s/m. nullptr
+     * seb_sw_flux_default otherwise -- and the skin temperature) and the canopy's
+     * vapor-deficit parameter HS. Absent pieces are a fraction of 0, resistances of
+     * 1e6 s/m and an HS of 0. nullptr
      * when the option is off or the level has not been built. Recomputed on every call,
      * on the valid cells; the halo is not filled.
+     *
+     * @param lev  level
+     * @param maps with erf.radiation.seb_soil_type_from_file and
+     *             seb_vegetation_type_from_file, the level's soil and land-use categories:
+     *             a column of a usable soil category takes that category's soil
+     *             parameters, and a column of a land-use category takes its canopy
+     *             parameters, or no vegetation for 13, 15, 16, 17 and 20 (ERF_SEBTypeMaps.H);
+     *             other columns (water) keep the one category of the inputs. Null
+     *             pointers: every column keeps the one category.
      */
-    [[nodiscard]] const amrex::MultiFab* seb_surface_moisture (int lev);
+    [[nodiscard]] const amrex::MultiFab* seb_surface_moisture (int lev,
+                                                               const SEBTypeMaps& maps = SEBTypeMaps{});
+
+    /**
+     * @brief The field seb_surface_moisture last computed for level lev, for the output;
+     * nullptr when the option is off or the level has not been built. Before the first
+     * call it holds zeros.
+     */
+    [[nodiscard]] const amrex::MultiFab* seb_surface_moisture_field (int lev) const
+    {
+        if (!active() || !m_rad->seb_enable || !m_rad->seb_surface_layer_uses_moisture ||
+            lev >= static_cast<int>(m_moisture.size())) {
+            return nullptr;
+        }
+        return m_moisture[lev].get();
+    }
 
     /**
      * @brief Every field of the force-restore state of @p lev that evolves and so must
@@ -265,6 +320,14 @@ public:
      * erf.radiation.seb_t_deep_default at a radiation step, it is one of
      * seb_prognostic_fields and it is written to the checkpoint and read back.
      */
+    /** @brief True when seb_surface_moisture forms a canopy resistance, which reads the
+     *  shortwave down at the surface: erf.radiation.seb_surface_layer_uses_moisture with a
+     *  soil and a vegetation type (RadChoice::init_params requires the soil type then). */
+    [[nodiscard]] bool canopy_reads_shortwave () const {
+        return m_rad && m_rad->seb_enable && m_rad->seb_surface_layer_uses_moisture &&
+               m_rad->seb_vegetation_type != 0 && m_rad->seb_soil_type != 0;
+    }
+
     [[nodiscard]] bool seb_t_deep_is_state () const {
         return active() && m_rad->seb_enable &&
                (m_rad->seb_deep_prognostic_enable ||
@@ -279,6 +342,39 @@ public:
     [[nodiscard]] amrex::MultiFab* seb_t_deep_state (int lev) {
         return (seb_t_deep_is_state() && lev >= 0 && lev < static_cast<int>(m_t_deep.size()))
                ? m_t_deep[lev].get() : nullptr;
+    }
+
+    /**
+     * @brief True when the deep water content is part of the state: it evolves
+     * (erf.radiation.seb_deep_prognostic_enable) or it was set per column from the initial
+     * file (erf.radiation.seb_init_soil_moisture_from_file). It is then not reset to
+     * erf.radiation.seb_q_deep_default at a radiation step, it is one of
+     * seb_prognostic_fields and it is written to the checkpoint and read back.
+     */
+    [[nodiscard]] bool seb_q_deep_is_state () const {
+        return active() && m_rad->seb_enable &&
+               (m_rad->seb_deep_prognostic_enable ||
+                (m_rad->seb_prognostic_enable && m_rad->seb_init_soil_moisture_from_file));
+    }
+
+    /**
+     * @brief The surface water content q_s [m^3/m^3] of @p lev for
+     * ERF::init_seb_soil_moisture_from_file to write, or nullptr when the prognostic
+     * balance does not run or the level has not been built.
+     */
+    [[nodiscard]] amrex::MultiFab* seb_q_sfc_state (int lev) {
+        return (seb_prognostic_active() && lev >= 0 && lev < static_cast<int>(m_q_sfc.size()))
+               ? m_q_sfc[lev].get() : nullptr;
+    }
+
+    /**
+     * @brief The deep water content [m^3/m^3] of @p lev for
+     * ERF::init_seb_soil_moisture_from_file to write, or nullptr when it is not part of
+     * the state (seb_q_deep_is_state) or the level has not been built.
+     */
+    [[nodiscard]] amrex::MultiFab* seb_q_deep_state (int lev) {
+        return (seb_q_deep_is_state() && lev >= 0 && lev < static_cast<int>(m_q_deep.size()))
+               ? m_q_deep[lev].get() : nullptr;
     }
 
     /** @brief The deep temperature [K] and column water content of @p lev, or nullptr. Read-only: for output. */
@@ -305,6 +401,55 @@ public:
     [[nodiscard]] bool seb_prognostic_active () const {
         return active() && m_rad->seb_enable && m_rad->seb_prognostic_enable;
     }
+
+    /**
+     * @brief True when the ground balance of @p lev runs although the level takes its
+     * radiation from its parent: a level above 0 whose boxes do not span the column
+     * (rad_boxes_span_column() false) but all start on the ground (rad_boxes_on_ground()),
+     * with the balance evolving its state (seb_prognostic_active()), no building cover and
+     * no land-surface model forcing on the level. The balance there forms its net surface
+     * fluxes from the parent's downwelling radiation (nest_downwelling()) and the level's
+     * own albedo, emissivity and skin. @p ba and @p dom are the level's grids and domain.
+     */
+    [[nodiscard]] bool balance_on_nest (int lev, const amrex::BoxArray& ba, const amrex::Box& dom) const;
+
+    /**
+     * @brief Marks the net radiation of nest @p lev as not formed for this step, so the
+     * balance step after the dycore does not run on that of an earlier step. ERF calls it
+     * when it has no parent downwelling to hand the nest (ERF::fill_seb_nest_forcing()).
+     */
+    void invalidate_nest_radiation (int lev) {
+        if (lev >= 0 && lev < static_cast<int>(m_flux_diag.size())) { m_flux_diag[lev] = FluxDiag{}; }
+    }
+
+    /**
+     * @brief The downwelling radiation at the ground of @p lev (2D: i,j; components
+     * SFC_DOWN_BEAM, SFC_DOWN_DIFFUSE, SFC_DOWN_LW, W/m^2), or nullptr when the level keeps
+     * none (no prognostic balance on the sweep's fluxes) or has not yet had a sweep or, on a
+     * nest (balance_on_nest()), a balance step. On a level that sweeps it is the last
+     * sweep's; on a nest, what its parent last handed it. ERF interpolates it from a
+     * parent to a nest (ERF::fill_seb_nest_forcing()). Read-only.
+     */
+    [[nodiscard]] const amrex::MultiFab* surface_downwelling (int lev) const noexcept {
+        return (lev >= 0 && lev < static_cast<int>(m_sfc_down.size()) && m_sfc_down[lev] &&
+                m_sfc_down_set[lev] != 0) ? m_sfc_down[lev].get() : nullptr;
+    }
+
+    /**
+     * @brief The field ERF fills with the parent's downwelling radiation before the
+     * balance step of a nest (balance_on_nest()); nullptr when the level keeps none.
+     */
+    [[nodiscard]] amrex::MultiFab* nest_downwelling (int lev) noexcept {
+        return (lev >= 0 && lev < static_cast<int>(m_sfc_down.size())) ? m_sfc_down[lev].get()
+                                                                         : nullptr;
+    }
+
+    //! Components of surface_downwelling(): the direct beam, the diffuse shortwave and
+    //! the longwave reaching the ground [W/m^2].
+    static constexpr int SFC_DOWN_BEAM = 0;
+    static constexpr int SFC_DOWN_DIFFUSE = 1;
+    static constexpr int SFC_DOWN_LW = 2;
+    static constexpr int SFC_DOWN_NCOMP = 3;
 
     /** @brief True when define_level allocated the land-model forcing fields on @p lev. */
     [[nodiscard]] bool supplies_land_forcing (int lev) const noexcept {
@@ -594,6 +739,8 @@ private:
     ForceRestoreHydrology m_hydro;                                  // rain, runoff, drainage (ERF_ForceRestoreHydrologyState.H)
     ForceRestoreSnow m_snow;                                        // snow water equivalent (ERF_ForceRestoreSnowState.H)
     amrex::Vector<std::unique_ptr<amrex::MultiFab>> m_moisture;    // seb_surface_moisture (seb_surface_layer_uses_moisture)
+    amrex::Vector<std::unique_ptr<amrex::MultiFab>> m_sw_down_restart; // shortwave down of the checkpoint, until the first advance (read_checkpoint)
+    std::unique_ptr<SEBTypeTablesOnDevice> m_type_tables;            // the category tables of seb_surface_moisture, in device memory
 
     // What the sweep hands to a land-surface model (2D: i,j), allocated when
     // define_level is asked to supply it. These are the DOWNWELLING fluxes, as opposed to
@@ -602,6 +749,13 @@ private:
     amrex::Vector<std::unique_ptr<amrex::MultiFab>> m_sw_dn_sfc;   // downwelling shortwave at the surface [W/m^2]
     amrex::Vector<std::unique_ptr<amrex::MultiFab>> m_lw_dn_sfc;   // downwelling longwave at the surface [W/m^2]
     amrex::Vector<std::unique_ptr<amrex::MultiFab>> m_cos_zenith;  // cosine of the solar zenith angle, >= 0 [1]
+
+    // The downwelling radiation at the ground (surface_downwelling(), SFC_DOWN_NCOMP
+    // components, 2D: i,j), allocated with a prognostic balance on the sweep's fluxes: on a
+    // level that sweeps the sweep writes it, on a nest (balance_on_nest()) ERF fills it from
+    // the parent. Formed again every step, so no checkpoint holds it.
+    amrex::Vector<std::unique_ptr<amrex::MultiFab>> m_sfc_down;
+    amrex::Vector<int> m_sfc_down_set;   // 1 once a sweep or, on a nest, a balance step has filled it
 
     // The canopy forcing of the building faces (see supply_canopy_forcing), its top
     // interface counted from the surface, and the step of the sweep that last wrote it

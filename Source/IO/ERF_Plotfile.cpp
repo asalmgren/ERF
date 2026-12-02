@@ -1188,6 +1188,7 @@ ERF::FillPlot3DVars (int lev,
             const int qv_comp = mi.qv;
             const bool anelastic = solverChoice.compressibility_type[lev] != CompressibilityType::FullyCompressible;
             const Real rdOcp = solverChoice.rdOcp;
+            const SatMethod sat_method = SolverChoice::saturation_method;
             ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
                 Real qv = (qv_comp >= 0) ? S_arr(i,j,k,qv_comp)/S_arr(i,j,k,Rho_comp) : zero;
                 Real T = anelastic ?
@@ -1199,7 +1200,7 @@ ERF::FillPlot3DVars (int lev,
                 Real pv = p_arr(i,j,k) * qv / (RdoRv + qv);
                 // Relative-humidity factor H^(-r_v R_v / fac) of Emanuel (1994, eq. 4.5.11);
                 // H is capped at 1 (supersaturation) and floored so dry air gives exactly 1
-                Real e_sat = Real(100.0) * erf_esatw(T);
+                Real e_sat = Real(100.0) * erf_esatw(T, sat_method);
                 Real H = amrex::max(Real(1.e-10), amrex::min(Real(1.0), pv / e_sat));
 
                 derdat(i, j, k, mf_comp) = T*std::pow((p_arr(i,j,k) - pv)/p_0, -R_d/fac)
@@ -1224,6 +1225,7 @@ ERF::FillPlot3DVars (int lev,
             const int qv_comp = mi.qv;
             const bool anelastic = solverChoice.compressibility_type[lev] != CompressibilityType::FullyCompressible;
             const Real rdOcp = solverChoice.rdOcp;
+            const SatMethod sat_method = SolverChoice::saturation_method;
             ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept
             {
                 const Real qv       = (qv_comp >= 0) ? S_arr(i,j,k,qv_comp)/S_arr(i,j,k,Rho_comp) : zero;
@@ -1232,7 +1234,7 @@ ERF::FillPlot3DVars (int lev,
                     getTgivenPandTh(p_arr(i,j,k), S_arr(i,j,k,RhoTheta_comp) /
                                     S_arr(i,j,k,Rho_comp), rdOcp) :
                     getTgivenRandRTh(S_arr(i,j,k,Rho_comp), S_arr(i,j,k,RhoTheta_comp), qv);
-                const Real e_sat = Real(100.0) * erf_esatw(T);
+                const Real e_sat = Real(100.0) * erf_esatw(T, sat_method);
 
                 const Real P     = p_arr(i,j,k);
                 const Real e_act = P * qv / (RdoRv + qv);
@@ -1292,7 +1294,7 @@ ERF::FillPlot3DVars (int lev,
         if ( (containerHasElement(plot_var_names, "dpdx")) ||
              (containerHasElement(plot_var_names, "dpdy")) ||
              (containerHasElement(plot_var_names, "dpdz")) ) {
-            compute_gradp(pressure, geom[lev], *z_phys_nd[lev].get(), *z_phys_cc[lev].get(), mapfac[lev],
+            compute_gradp(lev, pressure, geom[lev], *z_phys_cc[lev].get(), mapfac[lev],
                           get_eb(lev), gradp_temp, solverChoice);
         }
     }
@@ -1348,7 +1350,7 @@ ERF::FillPlot3DVars (int lev,
 
     if ( (containerHasElement(plot_var_names, "pres_hse_x")) ||
          (containerHasElement(plot_var_names, "pres_hse_y")) ) {
-        compute_gradp(p_hse, geom[lev], *z_phys_nd[lev].get(), *z_phys_cc[lev].get(), mapfac[lev],
+        compute_gradp(lev, p_hse, geom[lev], *z_phys_cc[lev].get(), mapfac[lev],
                       get_eb(lev), gradp_temp, solverChoice);
     }
 
@@ -1948,6 +1950,7 @@ ERF::FillPlot3DVars (int lev,
                 const Array4<Real>& derdat  = mf_dst.array(mfi);
                 const Array4<Real const>& p_arr = pressure.array(mfi);
                 const Array4<Real const>& S_arr = vars_new[lev][Vars::cons].const_array(mfi);
+                const SatMethod sat_method = SolverChoice::saturation_method;
                 ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept
                 {
                     Real qv = S_arr(i,j,k,qv_comp) / S_arr(i,j,k,Rho_comp);
@@ -1956,7 +1959,7 @@ ERF::FillPlot3DVars (int lev,
                                         S_arr(i,j,k,Rho_comp), rdOcp) :
                         getTgivenRandRTh(S_arr(i,j,k,Rho_comp), S_arr(i,j,k,RhoTheta_comp), qv);
                     Real p  = p_arr(i,j,k) * Real(0.01);
-                    erf_qsatw(T, p, derdat(i,j,k,mf_comp));
+                    erf_qsatw(T, p, derdat(i,j,k,mf_comp), sat_method);
                 });
             }
             mf_comp ++;
@@ -1997,6 +2000,7 @@ ERF::FillPlot3DVars (int lev,
                     const auto state = vars_new[lev][Vars::cons].const_array(mfi);
                     const auto p0 = p_hse.const_array(mfi);
                     const auto pfield = pressure.const_array(mfi);
+                    const SatMethod sat_method = SolverChoice::saturation_method;
                     ParallelFor(bx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
                         const Real rho = state(i,j,k,Rho_comp);
                         const Real qv = state(i,j,k,qv_comp) / rho;
@@ -2007,7 +2011,7 @@ ERF::FillPlot3DVars (int lev,
                             getTgivenRandRTh(rho, state(i,j,k,RhoTheta_comp), qv);
                         const Real vapor_pressure = p * qv / (RdoRv + qv);
                         derdat(i,j,k,mf_comp) = vapor_pressure /
-                            (Real(100.0) * erf_esatw(T));
+                            (Real(100.0) * erf_esatw(T, sat_method));
                     });
                 }
                 ++mf_comp;
@@ -2404,7 +2408,7 @@ ERF::Write3DPlotFile (int which, PlotFileType plotfile_type, Vector<std::string>
         m_SurfaceModel->write_output(finest_level, tnew, "plt_surf_", istep, refRatio());
     }
 
-#ifdef ERF_USE_RRTMGP
+#ifdef ERF_USE_NETCDF
     /*
     // write additional RRTMGP data
     // TODO: currently single level only

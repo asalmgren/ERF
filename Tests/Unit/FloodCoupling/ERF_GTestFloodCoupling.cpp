@@ -12,17 +12,23 @@
 #include <ERF_FloodEngineRegistry.H>
 #include <ERF_FloodGrid.H>
 #include <ERF_SurfacePrecipitation.H>
+#include <ERF_Constants.H>
+#include <ERF_IndexDefines.H>
 #include "../MovingBodies/ERF_GTestThrowOnAbort.H"
+#include "../ERF_GTestTempDir.H"
 
 #include <AMReX_MultiFab.H>
 #include <AMReX_Geometry.H>
 #include <AMReX_ParmParse.H>
+#include <AMReX_Utility.H>
+#include <AMReX_FileSystem.H>
 
 #include <gtest/gtest.h>
 
 #include <AMReX_Math.H>
 
 #include <algorithm>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -99,8 +105,17 @@ public:
             precip = std::make_unique<MultiFab>(f.precip_k0->boxArray(), f.precip_k0->DistributionMap(), 2, 0);
             MultiFab::Copy(*precip, *f.precip_k0, 0, 0, 2, 0);
         }
+        had_pressure = (f.surface_pressure_k0 != nullptr);
+        if (f.surface_pressure_k0) {
+            pressure = std::make_unique<MultiFab>(f.surface_pressure_k0->boxArray(),
+                                                  f.surface_pressure_k0->DistributionMap(), 1, 0);
+            MultiFab::Copy(*pressure, *f.surface_pressure_k0, 0, 0, 1, 0);
+        }
     }
     bool wants_surface_precip () const override { return m_wants; }
+    bool wants_surface_pressure () const override { return wants_pressure; }
+    // Carries no state between steps, so a restart has nothing to restore
+    void read_checkpoint (const std::string&, int) override {}
     std::vector<std::string> plot_var_names () const override { return m_names; }
     const MultiFab* plot_var (const std::string& n) const override
     {
@@ -112,6 +127,9 @@ public:
     Real last_dt   = Real(-1.0);
     bool had_precip = false;
     std::unique_ptr<MultiFab> precip;
+    bool wants_pressure = false;
+    bool had_pressure = false;
+    std::unique_ptr<MultiFab> pressure;
     const MultiFab* field = nullptr;
 
 private:
@@ -149,7 +167,36 @@ struct Rig
         MultiFab z(ba, dm, 1, 0); z.setVal(0.0_rt);
         cpl->advance(t, dt, u, v, z, s);
     }
+    void advance (double t, double dt, const FloodSurfacePressureSources& ps)
+    {
+        MultiFab u(convert(ba, IntVect(1, 0, 0)), dm, 1, 0); u.setVal(0.0_rt);
+        MultiFab v(convert(ba, IntVect(0, 1, 0)), dm, 1, 0); v.setVal(0.0_rt);
+        MultiFab z(ba, dm, 1, 0); z.setVal(0.0_rt);
+        cpl->advance(t, dt, u, v, z, SurfacePrecipAccumulationSources{}, ps);
+    }
 };
+
+// A dry or moist state whose lowest cells all have the pressure p_0 exactly in
+// closed form: R_d rho theta (1 + R_v/R_d q_v) = p_0, so getPgivenRTh gives
+// p_0 (1)^Gamma. The density varies over the columns, 1 + i/4 + j/8 kg/m3, so
+// the surface pressure p_0 + rho g z_agl differs in every column.
+MultiFab pressure_state (const BoxArray& ba, const DistributionMapping& dm, Real qv)
+{
+    MultiFab cons(ba, dm, RhoQ1_comp + 1, 0);
+    cons.setVal(0.0_rt);
+    const Real rt = p_0 / (R_d * (Real(1.0) + RvoRd * qv));
+    for (MFIter mfi(cons); mfi.isValid(); ++mfi) {
+        const auto a = cons.array(mfi);
+        ParallelFor(mfi.validbox(), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+        {
+            const Real rho = (k == 0) ? Real(1.0) + Real(0.25) * i + Real(0.125) * j : Real(-999.0);
+            a(i, j, k, Rho_comp)      = rho;
+            a(i, j, k, RhoTheta_comp) = (k == 0) ? rt : Real(-999.0);
+            a(i, j, k, RhoQ1_comp)    = (k == 0) ? rho * qv : Real(-999.0);
+        });
+    }
+    return cons;
+}
 
 /// Sets erf.flood inputs for one test and removes them afterwards
 class ScopedFloodInputs
@@ -276,6 +323,99 @@ TEST(FloodCoupler, AdvanceBeforeTheReferenceStops)
     EXPECT_EQ(r.eng->n_advance, 0);
 }
 
+// The surface pressure on a flat mesh: the lowest center is dz/2 = 25 m above
+// the ground, so each column gets p_0 + rho g 25, dry and moist
+TEST(FloodCoupler, HandsTheSurfacePressureOnAFlatMesh)
+{
+    for (const Real qv : {Real(0.0), Real(0.0125)}) {
+        Rig r(false);
+        r.eng->wants_pressure = true;
+        const MultiFab cons = pressure_state(r.ba, r.dm, qv);
+        FloodSurfacePressureSources ps;
+        ps.cons  = &cons;
+        ps.moist = (qv > Real(0.0));
+        r.advance(0.0, 1.0, ps);
+        ASSERT_TRUE(r.eng->had_pressure);
+        EXPECT_FALSE(r.eng->had_precip);
+        // Only the k = 0 slabs of the level's columns
+        const BoxArray& pba = r.eng->pressure->boxArray();
+        ASSERT_EQ(pba.size(), r.ba.size());
+        for (int n = 0; n < pba.size(); ++n) {
+            EXPECT_EQ(pba[n].smallEnd(2), 0);
+            EXPECT_EQ(pba[n].bigEnd(2), 0);
+        }
+        const Real tol = p_0 * Real(10.0) * std::numeric_limits<Real>::epsilon();
+        EXPECT_LE(max_error(*r.eng->pressure, 0, [] AMREX_GPU_DEVICE (int i, int j, int)
+        {
+            return p_0 + (Real(1.0) + Real(0.25) * i + Real(0.125) * j) * CONST_GRAV * Real(25.0);
+        }), tol) << "q_v = " << qv;
+    }
+}
+
+// The surface pressure on a terrain-following mesh. The ground at node (i, j)
+// is g = 6 (i + j) m and the level k = 1 lies at 2g/3 + 50 m, so the lowest
+// center stands 25 - (mean ground of the cell's four nodes)/6 m above the
+// ground: 25 - (i + j + 1) m. A coupler that took the center's height above
+// z = 0, or dz/2, would be off by tens of Pa.
+TEST(FloodCoupler, HandsTheSurfacePressureOverTerrain)
+{
+    Rig r(false);
+    r.eng->wants_pressure = true;
+    const MultiFab cons = pressure_state(r.ba, r.dm, Real(0.0));
+    MultiFab z_nd(convert(r.ba, IntVect(1)), r.dm, 1, 0);
+    for (MFIter mfi(z_nd); mfi.isValid(); ++mfi) {
+        const auto a = z_nd.array(mfi);
+        ParallelFor(mfi.validbox(), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+        {
+            const Real g = Real(6.0) * (i + j);
+            a(i, j, k) = g * (Real(1.0) - Real(k) / Real(3.0)) + Real(50.0) * k;
+        });
+    }
+    BoxList bl2;
+    for (int n = 0; n < r.ba.size(); ++n) { Box b = r.ba[n]; b.setBig(2, 0); bl2.push_back(b); }
+    MultiFab z_sfc(convert(BoxArray(std::move(bl2)), IntVect(1, 1, 0)), r.dm, 1, 0);
+    for (MFIter mfi(z_sfc); mfi.isValid(); ++mfi) {
+        const auto a = z_sfc.array(mfi);
+        ParallelFor(mfi.validbox(), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+        {
+            a(i, j, k) = Real(6.0) * (i + j);
+        });
+    }
+    FloodSurfacePressureSources ps;
+    ps.cons = &cons;
+    ps.z_nd = &z_nd;
+    ps.z_sfc_nd = &z_sfc;
+    r.advance(0.0, 1.0, ps);
+    ASSERT_TRUE(r.eng->had_pressure);
+    const Real tol = p_0 * Real(10.0) * std::numeric_limits<Real>::epsilon();
+    EXPECT_LE(max_error(*r.eng->pressure, 0, [] AMREX_GPU_DEVICE (int i, int j, int)
+    {
+        return p_0 + (Real(1.0) + Real(0.25) * i + Real(0.125) * j) * CONST_GRAV * (Real(25.0) - Real(i + j + 1));
+    }), tol);
+}
+
+// An engine that does not read the pressure gets nullptr, even with a state given
+TEST(FloodCoupler, NoPressureForAnEngineThatDoesNotWantIt)
+{
+    Rig r(false);
+    const MultiFab cons = pressure_state(r.ba, r.dm, Real(0.0));
+    FloodSurfacePressureSources ps;
+    ps.cons = &cons;
+    r.advance(0.0, 1.0, ps);
+    EXPECT_EQ(r.eng->n_advance, 1);
+    EXPECT_FALSE(r.eng->had_pressure);
+}
+
+// An engine that reads the pressure stops a coupler given no state
+TEST(FloodCoupler, PressureWithoutAStateStops)
+{
+    Rig r(false);
+    r.eng->wants_pressure = true;
+    const std::string msg = erf_gtest::abort_message([&] { r.advance(0.0, 1.0, FloodSurfacePressureSources{}); });
+    EXPECT_NE(msg.find("reads the surface pressure but advance() was given no state"), std::string::npos) << msg;
+    EXPECT_EQ(r.eng->n_advance, 0);
+}
+
 // The ERF plotfile gets the mean of the engine's field over each column at k = 0,
 // zero above and on every other level
 TEST(FloodCoupler, PlotFieldIsTheColumnMeanAtTheSurface)
@@ -392,4 +532,119 @@ TEST(FloodCouplingParams, RangeChecksAndEngineChoice)
         EXPECT_NE(erf_gtest::abort_message([] { FloodCouplingParams::read(); })
                       .find("several flood engines are compiled in"), std::string::npos);
     }
+}
+
+namespace {
+
+// A scheme with a total that holds the cloud ice (WSM6, WDM6): rain, snow and the
+// total, each in kg/m2, with rest_is_frozen set
+struct IceSources
+{
+    MultiFab total, rain, snow;
+    SurfacePrecipAccumulationSources s;
+    explicit IceSources (const Rig& r, bool rest_frozen)
+        : total(r.ba, r.dm, 1, 0), rain(r.ba, r.dm, 1, 0), snow(r.ba, r.dm, 1, 0)
+    {
+        s.total = {&total, Real(1.0)};
+        s.rain  = {&rain, Real(1.0)};
+        s.snow  = {&snow, Real(1.0)};
+        s.rest_is_frozen = rest_frozen;
+    }
+    // rain r, snow sn and cloud ice ci in every column
+    void set (Real r, Real sn, Real ci)
+    {
+        set_k0(rain,  [=] AMREX_GPU_DEVICE (int, int) { return r; });
+        set_k0(snow,  [=] AMREX_GPU_DEVICE (int, int) { return sn; });
+        set_k0(total, [=] AMREX_GPU_DEVICE (int, int) { return r + sn + ci; });
+    }
+};
+
+// A checkpoint directory with Level_0 and the flood's Level_1, removed afterwards
+struct ScratchCheckpoint
+{
+    std::string dir = erf_gtest_temp_path("flood_precip_ref").string();
+    ScratchCheckpoint ()
+    {
+        if (ParallelDescriptor::IOProcessor()) {
+            UtilCreateDirectory(dir + "/Level_0", 0755);
+            UtilCreateDirectory(dir + "/Level_1", 0755);
+        }
+        ParallelDescriptor::Barrier();
+    }
+    ~ScratchCheckpoint ()
+    {
+        ParallelDescriptor::Barrier();
+        if (ParallelDescriptor::IOProcessor()) { FileSystem::RemoveAll(dir); }
+    }
+    // The I/O rank writes the headers; wait for it before any rank looks
+    bool has (const std::string& f) const
+    {
+        amrex::ParallelDescriptor::Barrier();
+        return amrex::FileExists(dir + "/Level_1/" + f + "_H");
+    }
+};
+
+} // namespace
+
+// With the cloud ice frozen the reference goes to FloodPrecipRefIce, and a restart
+// reads it back: a correction pending at the checkpoint reaches the next step
+TEST(FloodCoupler, ACloudIceReferenceIsCheckpointedUnderItsOwnName)
+{
+    ScratchCheckpoint chk;
+    {
+        Rig r;
+        IceSources a(r, true);
+        a.set(Real(4.0), Real(2.0), Real(1.0));
+        r.cpl->set_precip_reference(a.s);
+        r.cpl->write_checkpoint(chk.dir);
+    }
+    EXPECT_TRUE(chk.has("FloodPrecipRefIce"));
+    EXPECT_FALSE(chk.has("FloodPrecipRef"));
+
+    // The restored accumulators hold one more unit of each, as after a finer level's correction
+    Rig r;
+    IceSources a(r, true);
+    a.set(Real(5.0), Real(3.0), Real(2.0));
+    r.cpl->set_precip_reference(a.s);
+    r.cpl->read_checkpoint(chk.dir, 0);
+    r.advance(0.0, 1.0, a.s);
+    EXPECT_EQ(max_error(*r.eng->precip, 0, [] AMREX_GPU_DEVICE (int, int, int) { return Real(1.0); }), Real(0.0));
+    EXPECT_EQ(max_error(*r.eng->precip, 1, [] AMREX_GPU_DEVICE (int, int, int) { return Real(2.0); }), Real(0.0));
+}
+
+// A checkpoint written before the cloud ice was frozen holds a FloodPrecipRef with
+// the ice in the liquid part. A run with the ice frozen does not read it: it keeps
+// the reference of the restored accumulators, so the restart hands over no step of
+// negative rain and frozen ice it already had
+TEST(FloodCoupler, AReferenceWithTheCloudIceLiquidIsNotRead)
+{
+    ScratchCheckpoint chk;
+    {
+        Rig r;
+        IceSources a(r, false);
+        a.set(Real(4.0), Real(2.0), Real(3.0));
+        r.cpl->set_precip_reference(a.s);
+        r.cpl->write_checkpoint(chk.dir);
+    }
+    EXPECT_TRUE(chk.has("FloodPrecipRef"));
+    EXPECT_FALSE(chk.has("FloodPrecipRefIce"));
+
+    Rig r;
+    IceSources a(r, true);
+    a.set(Real(4.0), Real(2.0), Real(3.0));
+    r.cpl->set_precip_reference(a.s);
+    r.cpl->read_checkpoint(chk.dir, 0);
+    r.advance(0.0, 1.0, a.s);
+    EXPECT_EQ(max_error(*r.eng->precip, 0, [] AMREX_GPU_DEVICE (int, int, int) { return Real(0.0); }), Real(0.0));
+    EXPECT_EQ(max_error(*r.eng->precip, 1, [] AMREX_GPU_DEVICE (int, int, int) { return Real(0.0); }), Real(0.0));
+
+    // A run that keeps the ice liquid still reads its FloodPrecipRef
+    Rig q;
+    IceSources b(q, false);
+    b.set(Real(5.0), Real(2.0), Real(3.0));
+    q.cpl->set_precip_reference(b.s);
+    q.cpl->read_checkpoint(chk.dir, 0);
+    q.advance(0.0, 1.0, b.s);
+    EXPECT_EQ(max_error(*q.eng->precip, 0, [] AMREX_GPU_DEVICE (int, int, int) { return Real(1.0); }), Real(0.0));
+    EXPECT_EQ(max_error(*q.eng->precip, 1, [] AMREX_GPU_DEVICE (int, int, int) { return Real(0.0); }), Real(0.0));
 }

@@ -121,7 +121,11 @@ coupled to ERF the same way.
   holds in the checkpoint, so a restarted run injects the same heat in its
   first step as an uninterrupted one. It also provides helpers a fire engine
   may use: a wind sampler (``ERF_FireWindExtract.H``) and the ground height
-  of each atmospheric column (``ERF_FireSurfaceHeight.H``).
+  of each atmospheric column (``ERF_FireSurfaceHeight.H``). The fire grid,
+  the engine registry, the common inputs and the start-up checks are thin
+  wrappers over a layer the fire and the flood couplings share
+  (``Source/SurfaceCoupling``), which is compiled into any build with either
+  coupling.
 * **The fire engine** (``FireEngine`` in ``ERF_FireEngine.H``) is the fire
   model itself: it advances the front on the fire grid and reports, after
   each step, the sensible and latent heat flux into the air on the fire grid
@@ -135,7 +139,11 @@ in x and y. Each fire box is an atmospheric box refined by the ratio, owned
 by the same rank, and every x and y box length on that level must be
 divisible by the ratio; the run stops at start-up naming the first box that
 is not, with the inputs to change. The level must keep its boxes for the whole
-run (on a level above 0, :cpp:`erf.regrid_int` must be off), its boxes must
+run (on a level above 0, :cpp:`erf.regrid_int` at most 0, or the block's own
+``<block>.regrid_int`` under MultiBlock; the default is -1, and no wrfinput
+or met_em nest at that level or a coarser one may start after the run; with
+:cpp:`erf.fire.anchor_level` unset, none at a finer level either, since it
+would put a level above the fire grid's during the run), its boxes must
 form one rectangle, no box may be split in z, and the bottom boundary must be
 a surface layer unless the engine says it reads nothing from one
 (``FireEngine::needs_surface_layer``; the example engine and LSFIRE do not).
@@ -196,8 +204,9 @@ The engine contract
 **Fluxes.** ``fill_fluxes`` returns the sensible and latent heat flux into
 the air, per unit ground area [W/m²], positive upward, on the fire grid.
 Each is the time mean over exactly the interval of the last ``advance``,
-:math:`[t_n, t_{n+1}]` with :math:`t_n` = ``forcing.time`` and
-:math:`t_{n+1} - t_n` = ``forcing.dt``, however the engine steps inside it:
+:math:`[t_n, t_{n+1}]` with :math:`t_n` = ``forcing.time`` (a double, as
+ERF keeps its time) and :math:`t_{n+1} - t_n` = ``forcing.dt``, however
+the engine steps inside it:
 an engine that subcycles sums its substep fluxes times their steps and
 divides by ``forcing.dt``. The coupling then injects that mean, unchanged, at
 every Runge-Kutta stage of the next ERF step of the fire grid's level, over
@@ -208,7 +217,7 @@ step.
 **Water.** The latent flux is the energy of the water vapor the fire
 releases. The coupling turns it into a vapor mass flux
 :math:`F_q = Q_{lat} / L_v` [kg/m²/s], with :math:`L_v` the latent heat of
-vaporisation of ``ERF_Constants.H``, and injects it into
+vaporization of ``ERF_Constants.H``, and injects it into
 :math:`\rho_d q_v` with the vertical profile of the heat. An engine that
 computes a mass flux multiplies it by that same :math:`L_v`, so the water the
 atmosphere receives is exactly the water the engine released.
@@ -314,7 +323,7 @@ the profile between its own faces; on a grid stretched by a constant ratio
 depth :math:`2\alpha_g/(1+r)`, which places slightly more of the heat in the
 lowest cells (about 1 % of the flux moves down at :math:`r = 1.05`). The latent
 flux is distributed the same way into the vapor equation (divided by the
-latent heat of vaporisation) when :cpp:`erf.fire.inject_latent` is true and a
+latent heat of vaporization) when :cpp:`erf.fire.inject_latent` is true and a
 moisture model is active.
 
 :cpp:`erf.fire.heat_profile = bottom_cell` replaces the profile: the whole
@@ -342,7 +351,7 @@ with neither factor (the factors multiply it by the profile-weighted mean of
 :math:`\rho`, of :math:`1/\Pi`, or of :math:`\rho/\Pi` with both, essentially
 their values near the surface). The Exner factor applies only to sensible
 heating. The latent flux is converted to a water-mass flux by dividing by
-the latent heat of vaporisation :math:`L_v` of ``ERF_Constants.H`` and enters the conserved water-vapor source
+the latent heat of vaporization :math:`L_v` of ``ERF_Constants.H`` and enters the conserved water-vapor source
 without Exner scaling. The optional legacy density multiplier still scales
 both the sensible and water-vapor tendencies.
 
@@ -396,6 +405,13 @@ A restart that re-makes the level-0 grids (with
 :cpp:`erf.regrid_level_0_on_restart`, or on more ranks than the checkpoint has
 level-0 boxes) is not supported with a fire running and stops before
 reading the checkpoint.
+
+On a restart the coupling looks for the held heat on every level the
+checkpoint holds, not only on the levels of this run's :cpp:`amr.max_level`,
+and passes the engine the same finest level to search. A checkpoint whose fire
+grid sat on another level or over other columns stops the run naming
+:cpp:`erf.fire.anchor_level`, also when the restart has fewer levels than the
+run that wrote it.
 
 Heat placement around buildings
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -391,9 +391,9 @@ public:
         }
     }
 
-private:
     /// The heavy-gas release (see the class comment): the gas to the first passive scalar, the
-    /// dry air to rho, and the dry-air guard
+    /// dry air to rho, and the dry-air guard.  Public because nvcc does not allow a
+    /// __device__ lambda in a private member function.
     void add_heavy_gas_sources (amrex::MultiFab& cc_src,
                                 const amrex::MultiFab& cons,
                                 const amrex::MultiFab* z_phys_nd,
@@ -447,6 +447,7 @@ private:
         }
     }
 
+private:
     void read_rate_file (const std::string& fname)
     {
         amrex::Vector<char> chars;

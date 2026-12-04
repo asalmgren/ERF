@@ -91,10 +91,10 @@ erf.mass_source.rate_file = "release_rate.txt"
 # TIME STEP CONTROL
 # Fully compressible with implicit vertical acoustic substepping.  Without a fixed dt the
 # compressible path takes the acoustic-CFL step (~0.04 s here), so fix the slow step at an
-# advective one (0.25 s keeps the vertical CFL below ~1 for |w| up to 6 m/s in the 1.5 m
+# advective one (0.1 s keeps the vertical CFL below ~1 for |w| up to 15 m/s in the 1.5 m
 # cells) and the substep ratio for the horizontal acoustic CFL:
-# c * dt/ratio / dx = 340 * 0.25/10 / 20 = 0.43.
-erf.fixed_dt           = 0.25
+# c * dt/ratio / dx = 340 * 0.1/10 / 20 = 0.17.
+erf.fixed_dt           = 0.1
 erf.fixed_mri_dt_ratio = 10
 
 # DIAGNOSTICS & VERBOSITY

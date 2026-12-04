@@ -1,0 +1,140 @@
+# ------------------  INPUTS TO MAIN PROGRAM  -------------------
+# Satartia, MS (Feb 2020 CO2 pipeline rupture site): neutral ABL over real terrain.
+# Domain is 8 km x 8 km centred on the rupture, local (0,0) = release point
+# (lat 32.657874, lon -90.536598); see README.md.
+# Setup follows Exec/CanonicalTests/Real_Terrain/Askervein (inputs_les), but fully
+# compressible, since the anelastic projection does not admit the mass source.
+#
+# HEAVY GAS: inputs_satartia with the release as CO2 (erf.heavy_gas, branch heavy-gas-species):
+# the first passive scalar rhoadv_0 is rho_d q_g, the mass of CO2 per unit volume, and enters
+# the equation of state (R_g = 188.9 J/kg/K), the buoyancy and the inertia. The gas enters at
+# the temperature of the cells it goes into, so it is heavier than the air by its molar mass
+# alone, not by the cooling of the expanding jet. Build with make in this directory and run with
+#   INPUTS=inputs_satartia_heavygas TAG=heavygas ./run_scenario.sh 5 270
+
+erf.compressibility_type = FullyCompressible
+erf.buoyancy_type = 1        # full density departure (required by erf.heavy_gas)
+
+# THE HEAVY GAS: the first passive scalar is rho_d * q_g of CO2
+erf.heavy_gas.enable = true
+erf.heavy_gas.R      = 188.9      # [J/kg/K], CO2
+
+stop_time = 1800.0
+
+amrex.fpe_trap_invalid = 0
+
+fabarray.mfiter_tile_size = 1024 1024 1024
+
+# PROBLEM SIZE & GEOMETRY
+geometry.prob_lo        = -4000  -4000.  0.
+geometry.prob_hi        =  4000   4000.  761.3149   # = top of erf.terrain_z_levels
+amr.n_cell              =  400    400    56     # dx = dy = 20 m, the terrain table's own spacing
+amr.max_grid_size       =  100    100    56
+amr.blocking_factor     =  4
+
+# Vertical levels from make_zlevels.py: 1.5 m at the ground growing by 1.1 per cell to
+# 20 m above ~200 m, so a ground-hugging cloud a few metres deep spans several cells.
+erf.terrain_z_levels = 0.0000 1.5000 3.1500 4.9650 6.9615 9.1577 11.5734 14.2308 17.1538 20.3692 23.9061 27.7968 32.0764 36.7841 41.9625 47.6587 53.9246 60.8171 68.3988 76.7386 85.9125 96.0037 107.1041 119.3145 132.7460 147.5206 163.7726 181.6499 201.3149 221.3149 241.3149 261.3149 281.3149 301.3149 321.3149 341.3149 361.3149 381.3149 401.3149 421.3149 441.3149 461.3149 481.3149 501.3149 521.3149 541.3149 561.3149 581.3149 601.3149 621.3149 641.3149 661.3149 681.3149 701.3149 721.3149 741.3149 761.3149
+
+geometry.is_periodic    =  0      0      0
+
+# TERRAIN: SRTM 1-arcsec, resampled to 20 m (see README.md).
+# Heights are above sea level: 25 m to 112 m.
+erf.terrain_type            = StaticFittedMesh
+# The original terrain, open boundaries included. terrain_erf_blend600.txt (outer 600 m ramped
+# to flat, npz_to_erf_terrain.py --blend 600) was a workaround for a blow-up at the north face.
+erf.terrain_file_name       = "terrain_erf.txt"
+erf.terrain_smoothing       = 0
+erf.wall_dist_type          = terrain_height
+
+# BOUNDARY CONDITIONS
+zlo.type              = "surface_layer"
+erf.most.z0           = 0.1   # rural/wooded; run_scenario.sh passes it to make_sounding.py
+erf.most.pot_surf_temp = 300.0 # should match input_sounding
+
+zhi.type              = "SlipWall"
+
+# Wind: scenario parameters.  A neutral log law, given as the speed at
+# inflow_log_law.height above the LOCAL ground and the direction it blows FROM.
+# All four lateral faces are inflow_outflow: each face takes the log-law profile
+# only where the wind blows in, so any direction works without changing the faces.
+# The interior starts from input_sounding, which must match: run_scenario.sh
+# regenerates it from the same speed and direction.
+inflow_log_law.speed     = 5.0
+inflow_log_law.height    = 10.0
+inflow_log_law.direction = 270.0
+
+xlo.type = "inflow_outflow"
+xhi.type = "inflow_outflow"
+ylo.type = "inflow_outflow"
+yhi.type = "inflow_outflow"
+xlo.inflow_profile = "log_law"
+xhi.inflow_profile = "log_law"
+ylo.inflow_profile = "log_law"
+yhi.inflow_profile = "log_law"
+
+# INITIALIZATION
+erf.init_type = "input_sounding"
+erf.input_sounding_file = "input_sounding"
+erf.input_sounding_wind_above_ground = true
+
+# MASS SOURCE: the release, at the rupture (local 0,0), all of it CO2 (gas_mass_fraction
+# defaults to 1). It goes to rhoadv_0; heavy_gas_mass_fraction is rho_g / (rho_d + rho_g).
+# The run stops if the dry air falls below min_dry_fraction (default 0.01) of a source cell's mass.
+# erf.mass_source.theta is left unset on purpose: the CO2 is released at the ambient temperature,
+# the theta of each cell it enters, so it is heavier than the air by its molar mass alone.
+erf.mass_source.center    = 0.0 0.0
+erf.mass_source.radius    = 50.0     # m: the 24 columns whose centres are within 50 m
+erf.mass_source.height    = 20.0     # m above the local ground: the first 9 layers on this grid
+erf.mass_source.rate_file = "release_rate.txt"
+
+# TIME STEP CONTROL
+# Fully compressible with implicit vertical acoustic substepping.  Without a fixed dt the
+# compressible path takes the acoustic-CFL step (~0.04 s here), so fix the slow step at an
+# advective one (0.25 s keeps the vertical CFL below ~1 for |w| up to 6 m/s in the 1.5 m
+# cells) and the substep ratio for the horizontal acoustic CFL:
+# c * dt/ratio / dx = 340 * 0.25/10 / 20 = 0.43.
+erf.fixed_dt           = 0.25
+erf.fixed_mri_dt_ratio = 10
+
+# DIAGNOSTICS & VERBOSITY
+erf.sum_interval    = 1
+erf.v               = 1
+amr.v               = 1
+erf.mg_v            = 1
+
+# REFINEMENT / REGRIDDING
+amr.max_level       = 0
+
+# CHECKPOINT FILES
+erf.check_file      = chk
+erf.check_int       = 1000
+
+# PLOTFILES
+erf.plot_file_1     = "plt_"
+erf.plot_per_1      = 60.0
+erf.plot_vars_1     = density x_velocity y_velocity z_velocity theta pressure z_phys KE Kmh Kmv rhoadv_0 heavy_gas_mass_fraction total_density temp detJ
+
+erf.plot2d_file_1   = "plt2d_"
+erf.plot2d_int_1    = 10
+erf.plot2d_vars_1   = u_star
+
+# SOLVER CHOICE
+erf.dycore_horiz_adv_type  = "Upwind_5th"
+erf.dycore_vert_adv_type   = "Upwind_3rd"
+# WENO-Z for theta and the tracer: with Upwind_5th/3rd the tracer under- and overshot at the
+# sharp edge of the source region (min rho*s -0.065 kg/m^3 at 10 s); WENO-Z brings that to -3e-4
+erf.dryscal_horiz_adv_type = "WENOZ5"
+erf.dryscal_vert_adv_type  = "WENOZ3"
+
+erf.molec_diff_type = "None"
+
+erf.use_gravity = true
+
+# Turbulence closure: Deardorff TKE LES
+erf.les_type        = "Deardorff"
+erf.mix_isotropic   = false    # separate horizontal and vertical mixing lengths: cells are 13:1 at the ground
+
+erf.rayleigh_damp_W = true
+erf.rayleigh_dampcoef = 0.2 # [1/s]
+erf.rayleigh_zdamp = 250.

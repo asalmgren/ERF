@@ -64,7 +64,7 @@ The setup started from `Exec/CanonicalTests/Real_Terrain/Askervein`:
 - fully compressible (`erf.buoyancy_type = 1`), since the anelastic projection would
   remove the mass the source injects; fixed slow step `erf.fixed_dt = 0.1` (0.25 in the other two decks) with 10
   acoustic substeps. ERF lowers a fixed dt that is above its CFL limit;
-  `erf.fixed_dt_cfl_limit = false` keeps it.
+  `inputs_satartia_heavygas` sets `erf.fixed_dt_cfl_limit = false` to keep it.
 - Deardorff LES, `erf.mix_isotropic = false` (the cells are 13:1 at the ground)
 - `Upwind_5th`/`Upwind_3rd` for the dynamics, WENO-Z (`WENOZ5`/`WENOZ3`) for theta and
   the gas: with the upwind schemes the tracer undershot to -0.065 kg/m^3 at the edge

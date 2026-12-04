@@ -164,7 +164,7 @@ The script then:
 | `erf.plot_per_1=10` | 60 s | plotfiles more often, for a smoother movie |
 | `erf.plot_vars_1="heavy_gas_mass_fraction rhoadv_0 z_phys detJ"` | 15 fields | smaller plotfiles: only what the movie and mass check need |
 | `erf.plot2d_int_1=-1` | every 10 steps | turns off the 2D `u_star` plotfiles |
-| `erf.fixed_dt_cfl_limit=false` | true | keeps the time step you set; see below |
+| `erf.fixed_dt_cfl_limit=false` | false in `inputs_satartia_heavygas`, true in the others | keeps the time step you set; see below |
 
 For example, a 5-minute run at 3 m/s from the south-east on 16 ranks, with smaller plotfiles every 10 s:
 
@@ -176,7 +176,7 @@ INPUTS=inputs_satartia_heavygas TAG=heavygas ./run_scenario.sh 3 135 16 \
 
 ### Cost and output size
 
-The mesh has 9 million cells (400 x 400 x 56). `inputs_satartia_heavygas` fixes the time step at 0.1 s (`erf.fixed_dt`), with 10 acoustic substeps, so 1800 s takes 18,000 steps. A plotfile with all 15 fields is about 1.3 GB; with the four fields above it is about 0.35 GB. Checkpoints (`chk*`) are written every 1,000 steps. One GPU node with 4 NVIDIA A100s is a comfortable size for this case.
+The mesh has 9 million cells (400 x 400 x 56). `inputs_satartia_heavygas` fixes the time step at 0.1 s (`erf.fixed_dt`), with 10 acoustic substeps, so 1800 s takes 18,000 steps. It also sets `erf.fixed_dt_cfl_limit = false`; without it ERF would lower the step to about 0.06 s and the run would take about 30,000 steps. A plotfile with all 15 fields is about 1.3 GB; with the four fields above it is about 0.35 GB. Checkpoints (`chk*`) are written every 1,000 steps. One GPU node with 4 NVIDIA A100s is a comfortable size for this case.
 
 **Check the time step.** ERF lowers a fixed time step that is above its CFL limit when the run starts. Look for this line near the top of `run.log`:
 
@@ -184,7 +184,7 @@ The mesh has 9 million cells (400 x 400 x 56). `inputs_satartia_heavygas` fixes 
 grep "exceeds the CFL limit" run.log
 ```
 
-If it is there, the run uses a smaller step than `erf.fixed_dt` and will take more steps. `erf.fixed_dt_cfl_limit=false` keeps the step you set. That is safe if the limit is being set by sound waves, which the acoustic substeps already handle. If the limit comes from the flow itself, the larger step can make the run unstable.
+If it is there, the run uses a smaller step than `erf.fixed_dt` and will take more steps. `erf.fixed_dt_cfl_limit=false`, which the heavy-gas deck sets, keeps the step you set. That is safe if the limit is being set by sound waves, which the acoustic substeps already handle. If the limit comes from the flow itself, the larger step can make the run unstable.
 
 ## 4. Visualizing the results
 

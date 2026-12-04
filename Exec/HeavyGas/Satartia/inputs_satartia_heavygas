@@ -95,6 +95,9 @@ erf.mass_source.rate_file = "release_rate.txt"
 # cells) and the substep ratio for the horizontal acoustic CFL:
 # c * dt/ratio / dx = 340 * 0.1/10 / 20 = 0.17.
 erf.fixed_dt           = 0.1
+# Keep the 0.1 s step: at start-up ERF would lower it to the compressible CFL limit (~0.06 s
+# here), but the acoustic substeps already take care of the sound waves
+erf.fixed_dt_cfl_limit = false
 erf.fixed_mri_dt_ratio = 10
 
 # DIAGNOSTICS & VERBOSITY

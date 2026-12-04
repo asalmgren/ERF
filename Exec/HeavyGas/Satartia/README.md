@@ -2,6 +2,8 @@
 
 Flow over the real terrain around the site of the 22 February 2020 CO2 pipeline rupture near
 Satartia, Mississippi, with the released CO2 carried as a heavy gas (`erf.heavy_gas`).
+See `GUIDE.md` for a full walk-through: the heavy-gas equations, building, running and
+making movies.
 
 ## Build and run
 

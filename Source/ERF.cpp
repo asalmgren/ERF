@@ -505,7 +505,7 @@ ERF::seb_balance_runs (int lev) const
 }
 
 // The downwelling radiation at the ground of the parent (beam, diffuse shortwave, longwave;
-// TwoStreamRadiation::surface_downwelling()) interpolated onto a nest on the ground, before
+// ForceRestoreLand::surface_downwelling()) interpolated onto a nest on the ground, before
 // its balance step. The parent advanced first in this step, so it is the parent's radiation
 // of this step, or, under subcycling, of the parent step that contains it -- the step whose
 // heating rates interp_rad_from_coarse gives the nest. Conservative interpolation in x and y
@@ -517,10 +517,10 @@ bool
 ERF::fill_seb_nest_forcing (int lev)
 {
     AMREX_ALWAYS_ASSERT(lev > 0);
-    MultiFab* fine = two_stream_rad.nest_downwelling(lev);
+    MultiFab* fine = force_restore_land.nest_downwelling(lev);
     if (!fine) { return true; }
-    if (!two_stream_rad.surface_downwelling(lev-1)) { return false; }
-    MultiFab* crse = two_stream_rad.nest_downwelling(lev-1);
+    if (!force_restore_land.surface_downwelling(lev-1)) { return false; }
+    MultiFab* crse = force_restore_land.nest_downwelling(lev-1);
     // The coarse halo feeds the stencil, as in fill_seb_from_coarse.
     seb_extend_halo(*crse, geom[lev-1]);
     const IntVect rr2d(refRatio(lev-1)[0], refRatio(lev-1)[1], 1);
@@ -601,7 +601,7 @@ ERF::set_surface_layer_skin (int lev)
 {
     SurfaceLayer* surface_layer = m_SurfaceLayer[Orientation::zlo()].get();
     if (!surface_layer) { return; }
-    if (solverChoice.rad_type != RadiationType::TwoStream ||
+    if (!solverChoice.radChoice.seb_radiation_selected() ||
         !solverChoice.radChoice.seb_surface_layer_uses_skin) {
         surface_layer->set_skin_temperature(lev, nullptr);
         surface_layer->set_skin_moisture(lev, nullptr);
@@ -628,14 +628,14 @@ ERF::set_surface_layer_skin (int lev)
         return;
     }
     m_skin_uncoupled_warned[lev] = 0;
-    surface_layer->set_skin_temperature(lev, two_stream_rad.seb_t_sfc(lev));
+    surface_layer->set_skin_temperature(lev, force_restore_land.seb_t_sfc(lev));
     // With erf.radiation.seb_surface_layer_uses_moisture, also what the surface's mixing
     // ratio is formed from: the balance's current soil water and, with a soil type, the
     // soil's resistance (and with a vegetation type the canopy's too); nullptr when off.
     // With erf.radiation.seb_soil_type_from_file and seb_vegetation_type_from_file the
     // parameters of the soil and the canopy are those of each column's category.
     const RadChoice& rc = solverChoice.radChoice;
-    surface_layer->set_skin_moisture(lev, two_stream_rad.seb_surface_moisture(lev, seb_type_maps(lev)),
+    surface_layer->set_skin_moisture(lev, force_restore_land.seb_surface_moisture(lev, seb_type_maps(lev)),
                                      rc.seb_soil_type != 0);
 }
 
@@ -649,40 +649,41 @@ ERF::check_seb_surface_layer ()
 {
     m_seb_surface_layer_checked = true;
     const RadChoice& rc = solverChoice.radChoice;
-    // RadChoice reads the two-stream inputs only with the two-stream model, so a deck that
-    // sets this one with another model would run with it unread.
+    // The balance reads its file inputs only with the two-stream model: with another model
+    // (RRTMGP included, which drives the balance otherwise) a deck that sets one would run
+    // with it unread.
     if (solverChoice.rad_type != RadiationType::TwoStream) {
         ParmParse pp(pp_prefix);
         bool skin_from_file = false;
         pp.query("radiation.seb_init_skin_from_file", skin_from_file);
         if (skin_from_file) {
             Abort("erf.radiation.seb_init_skin_from_file = true needs erf.radiation_model = "
-                  "TwoStream: the skin temperature it sets belongs to the two-stream balance");
+                  "TwoStream: the balance reads the file only with the two-stream model");
         }
         bool t_deep_from_file = false;
         pp.query("radiation.seb_init_t_deep_from_file", t_deep_from_file);
         if (t_deep_from_file) {
             Abort("erf.radiation.seb_init_t_deep_from_file = true needs erf.radiation_model = "
-                  "TwoStream: the deep temperature it sets belongs to the two-stream balance");
+                  "TwoStream: the balance reads the file only with the two-stream model");
         }
         bool soil_moisture_from_file = false;
         pp.query("radiation.seb_init_soil_moisture_from_file", soil_moisture_from_file);
         if (soil_moisture_from_file) {
             Abort("erf.radiation.seb_init_soil_moisture_from_file = true needs "
-                  "erf.radiation_model = TwoStream: the soil water it sets belongs to the "
-                  "two-stream balance");
+                  "erf.radiation_model = TwoStream: the balance reads the file only with the "
+                  "two-stream model");
         }
         bool albedo_from_file = false;
         pp.query("radiation.seb_albedo_from_file", albedo_from_file);
         if (albedo_from_file) {
             Abort("erf.radiation.seb_albedo_from_file = true needs erf.radiation_model = "
-                  "TwoStream: the albedo it sets is the two-stream model's");
+                  "TwoStream: the balance reads the file only with the two-stream model");
         }
         bool emissivity_from_file = false;
         pp.query("radiation.seb_emissivity_from_file", emissivity_from_file);
         if (emissivity_from_file) {
             Abort("erf.radiation.seb_emissivity_from_file = true needs erf.radiation_model = "
-                  "TwoStream: the emissivity it sets is the two-stream model's");
+                  "TwoStream: the balance reads the file only with the two-stream model");
         }
         for (const char* kind : {"soil", "vegetation"}) {
             bool type_from_file = false;
@@ -690,12 +691,25 @@ ERF::check_seb_surface_layer ()
                      type_from_file);
             if (type_from_file) {
                 Abort(std::string("erf.radiation.seb_") + kind + "_type_from_file = true needs "
-                      "erf.radiation_model = TwoStream: the categories it sets are those of "
-                      "the two-stream balance's surface moisture");
+                      "erf.radiation_model = TwoStream: the balance reads the file only with "
+                      "the two-stream model");
             }
         }
     }
-    if (solverChoice.rad_type != RadiationType::TwoStream || !rc.seb_enable) { return; }
+    if (!force_restore_land.active()) { return; }
+    // RRTMGP drives the balance only on its own: a land-surface, urban or surface model would
+    // own the surface, and the topographic correction hands its fluxes to a land model.
+    if (solverChoice.rad_type == RadiationType::RRTMGP) {
+        if (solverChoice.lsm_type != LandSurfaceType::None ||
+            solverChoice.urban_type != UrbanType::None || m_SurfaceModel) {
+            Abort("The force-restore ground (erf.radiation.seb_*) with erf.radiation_model = RRTMGP cannot be used with "
+                  "a land-surface, urban or surface model: it owns the surface");
+        }
+        if (solverChoice.topographicChoice.active()) {
+            Abort("The force-restore ground (erf.radiation.seb_*) with erf.radiation_model = RRTMGP cannot be used with "
+                  "the topographic radiation correction (erf.topo_shading, erf.slope_rad)");
+        }
+    }
     // Checked here and not in init_seb_skin_from_file, so that a restart is checked too, and
     // because the surface model does not exist yet when the level is made. At a fresh start
     // InitData calls this after MakeNewLevelFromScratch, so the skin has been written by
@@ -830,8 +844,7 @@ void
 ERF::fill_seb_from_coarse (int lev)
 {
     if (lev == 0) { return; }
-    if (solverChoice.rad_type != RadiationType::TwoStream) { return; }
-    if (!two_stream_rad.seb_prognostic_active()) { return; }
+    if (!force_restore_land.seb_prognostic_active()) { return; }
 
     const IntVect rr2d(refRatio(lev-1)[0], refRatio(lev-1)[1], 1);
     // The coarse land mask is read here, each time a level is built or regridded: one
@@ -872,8 +885,8 @@ ERF::fill_seb_from_coarse (int lev)
         }
     };
     // t_sfc, q_sfc and, with the force-restore hydrology, its deep state and running totals.
-    const Vector<MultiFab*> fine_fields = two_stream_rad.seb_prognostic_fields(lev);
-    const Vector<MultiFab*> crse_fields = two_stream_rad.seb_prognostic_fields(lev-1);
+    const Vector<MultiFab*> fine_fields = force_restore_land.seb_prognostic_fields(lev);
+    const Vector<MultiFab*> crse_fields = force_restore_land.seb_prognostic_fields(lev-1);
     AMREX_ALWAYS_ASSERT(fine_fields.size() == crse_fields.size());
     for (int n = 0; n < fine_fields.size(); ++n) { fill_one(fine_fields[n], crse_fields[n]); }
     if (crse_has_water) {
@@ -934,7 +947,7 @@ ERF::init_seb_skin_from_file (int lev)
               std::to_string(lev) + " gave no skin temperature. It needs erf.init_type = "
               "WRFInput with TSK in the file, or erf.init_type = Metgrid with SKINTEMP");
     }
-    MultiFab* t_sfc = two_stream_rad.seb_t_sfc(lev);
+    MultiFab* t_sfc = force_restore_land.seb_t_sfc(lev);
     if (!t_sfc) {
         Abort("erf.radiation.seb_init_skin_from_file = true: the two-stream balance has no "
               "skin temperature at level " + std::to_string(lev));
@@ -1058,7 +1071,7 @@ ERF::apply_seb_surface_maps (int lev)
 {
     const SEBSurfaceMaps maps = seb_surface_maps(lev);
     if (!maps.albedo && !maps.emissivity) { return; }
-    two_stream_rad.apply_surface_maps(lev, maps);
+    force_restore_land.apply_surface_maps(lev, maps);
 }
 
 // apply_seb_surface_maps when the run starts, with a report of the range of each field.
@@ -1403,7 +1416,7 @@ ERF::init_seb_roughness_map (int lev)
 // case of init_seb_skin_from_file does not apply: the level's TMN is its own file's.
 //
 // With the input the deep temperature is carried state of the balance
-// (TwoStreamRadiation::seb_t_deep_is_state): it is not reset each step, a level made later
+// (ForceRestoreLand::seb_t_deep_is_state): it is not reset each step, a level made later
 // takes its parent's, and the checkpoint holds it. So this is not called on a restart.
 //
 // Nothing runs when the input is false.
@@ -1434,7 +1447,7 @@ ERF::init_seb_t_deep_from_file (int lev)
               "with TMN in the file, on every column of the level and inside the range the "
               "reader accepts (see the reader's report above)");
     }
-    MultiFab* t_deep = two_stream_rad.seb_t_deep_state(lev);
+    MultiFab* t_deep = force_restore_land.seb_t_deep_state(lev);
     if (!t_deep) {
         Abort("erf.radiation.seb_init_t_deep_from_file = true: the two-stream balance has no "
               "deep temperature at level " + std::to_string(lev));
@@ -1495,7 +1508,7 @@ ERF::init_seb_t_deep_from_file (int lev)
 // fill_seb_from_coarse gave it: the parent's values.
 //
 // With the input q_deep is carried state of the balance
-// (TwoStreamRadiation::seb_q_deep_is_state): it is not reset each step, a level made later
+// (ForceRestoreLand::seb_q_deep_is_state): it is not reset each step, a level made later
 // takes its parent's, and the checkpoint holds it. So this is not called on a restart.
 //
 // Nothing runs when the input is false.
@@ -1539,8 +1552,8 @@ ERF::init_seb_soil_moisture_from_file (int lev)
               std::to_string(dzs.size()) + " layer(s) and SMOIS " +
               std::to_string(smois->nComp()));
     }
-    MultiFab* q_sfc = two_stream_rad.seb_q_sfc_state(lev);
-    MultiFab* q_deep = two_stream_rad.seb_q_deep_state(lev);
+    MultiFab* q_sfc = force_restore_land.seb_q_sfc_state(lev);
+    MultiFab* q_deep = force_restore_land.seb_q_deep_state(lev);
     if (!q_sfc || !q_deep) {
         Abort(input + ": the two-stream balance has no soil water at level " +
               std::to_string(lev));
@@ -1803,15 +1816,14 @@ ERF::post_timestep (int nstep, double time, double dt_lev0)
             // level was built, and averaging that down would overwrite the coarse level's
             // own evolving surface underneath the nest -- pinning the longwave boundary
             // condition there at its level-creation value.
-            if (solverChoice.rad_type == RadiationType::TwoStream &&
-                two_stream_rad.seb_prognostic_active() &&
+            if (force_restore_land.seb_prognostic_active() &&
                 seb_balance_runs(lev+1))
             {
                 // t_sfc, q_sfc and, with the force-restore hydrology, its deep state and
                 // running totals (seb_prognostic_fields).
                 const IntVect rr2d(refRatio(lev)[0], refRatio(lev)[1], 1);
-                const Vector<MultiFab*> crse_fields = two_stream_rad.seb_prognostic_fields(lev);
-                const Vector<MultiFab*> fine_fields = two_stream_rad.seb_prognostic_fields(lev+1);
+                const Vector<MultiFab*> crse_fields = force_restore_land.seb_prognostic_fields(lev);
+                const Vector<MultiFab*> fine_fields = force_restore_land.seb_prognostic_fields(lev+1);
                 AMREX_ALWAYS_ASSERT(fine_fields.size() == crse_fields.size());
                 // With a water column on either level the mean is over the fine land
                 // columns, and a coarse water column keeps its values: the balance does not
@@ -2099,9 +2111,68 @@ ERF::WarnSteepTerrainAtOpenFaces (int lev)
     Print() << erf_terrain_file::OpenFaceSlopeWarning(lev, band, slopes, open, names);
 }
 
+/**
+ * Stop if a lateral face that reads a <face>.dirichlet_file is not at the flat-grid heights.
+ * The file holds one value per grid level for the whole face, at the heights of the flat grid
+ * (init_Dirichlet_bc_data). Where the terrain moves the face's levels off those heights, the
+ * ghost cells hold the profile at the wrong height, and the open-face diffusion takes them as
+ * the scalar at the face point, so the flux there would be wrong by O(1) (erf-model/ERF#5391).
+ * A face with no terrain on it is at the flat-grid heights, terrain-fitted mesh or not.
+ */
+void
+ERF::check_dirichlet_file_faces ()
+{
+    if (SolverChoice::mesh_type != MeshType::VariableDz || !z_phys_nd[0]) { return; }
+
+    const Box& domain = geom[0].Domain();
+    const Real tol    = Real(1.e-8) * geom[0].CellSize(2);
+    Gpu::DeviceVector<Real> zlev_d(zlevels_stag[0].size());
+    Gpu::copy(Gpu::hostToDevice, zlevels_stag[0].begin(), zlevels_stag[0].end(), zlev_d.begin());
+    const Real* zlev = zlev_d.data();
+    const int   klo  = domain.smallEnd(2);
+
+    for (int dir = 0; dir < 2; ++dir) {
+        for (const auto side : {Orientation::low, Orientation::high}) {
+            const Orientation face(dir, side);
+            if (!m_dirichlet_file_face[face]) { continue; }
+
+            // The nodes on the face, every level
+            Box slab = surroundingNodes(domain);
+            const int n = face.isLow() ? domain.smallEnd(dir) : domain.bigEnd(dir) + 1;
+            slab.setSmall(dir, n);
+            slab.setBig(dir, n);
+
+            ReduceOps<ReduceOpMax> reduce_op;
+            ReduceData<Real> reduce_data(reduce_op);
+            using ReduceTuple = typename decltype(reduce_data)::Type;
+            for (MFIter mfi(*z_phys_nd[0]); mfi.isValid(); ++mfi) {
+                const Box b = mfi.validbox() & slab;
+                if (!b.ok()) { continue; }
+                const auto z = z_phys_nd[0]->const_array(mfi);
+                reduce_op.eval(b, reduce_data, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept -> ReduceTuple
+                {
+                    return { std::abs(z(i,j,k) - zlev[k-klo]) };
+                });
+            }
+            Real dev = amrex::get<0>(reduce_data.value());
+            ParallelDescriptor::ReduceRealMax(dev);
+
+            if (dev > tol) {
+                const std::string& name = BoundaryFaceName[face];
+                Abort(name + ".dirichlet_file cannot be used where the terrain moves the face's levels off "
+                      "the flat-grid heights: it holds one value per grid level at those heights, not at "
+                      "the heights of the face's cells. Use " + name + ".inflow_profile = file, which "
+                      "takes the profile at each cell's height above the local ground.");
+            }
+        }
+    }
+}
+
 void
 ERF::InitData_post ()
 {
+    check_dirichlet_file_faces();
+
     if (solverChoice.advChoice.have_zero_flux_faces)
     {
         AMREX_ALWAYS_ASSERT_WITH_MESSAGE(finest_level == 0,
@@ -2938,7 +3009,7 @@ ERF::InitData_post ()
             // is not given; before the levels below take z0. seb_land_roughness is -1 when
             // it is not derived, and positive when it is (RadChoice::init_params).
             if (static_cast<int>(ori) == Orientation::zlo() &&
-                solverChoice.rad_type == RadiationType::TwoStream &&
+                solverChoice.radChoice.seb_radiation_selected() &&
                 solverChoice.radChoice.seb_land_roughness > 0.0) {
                 const Real z0 = solverChoice.radChoice.seb_land_roughness;
                 const bool taken = m_SurfaceLayer[ori]->set_default_roughness(z0);
@@ -3245,7 +3316,7 @@ ERF::InitData_post ()
 
     // The force-restore hydrology's rain comes from the microphysics' surface precipitation
     // accumulators: a scheme without them would give no rain, silently.
-    if (solverChoice.rad_type == RadiationType::TwoStream &&
+    if (solverChoice.radChoice.seb_radiation_selected() &&
         solverChoice.radChoice.seb_precipitation_source == SEBPrecipitationSource::Microphysics) {
         for (int lev = 0; lev <= finest_level; ++lev) {
             if (!micro || !surface_precip_has_any_source(micro->Get_Surface_Precip_Accumulation_Ptrs(lev))) {
@@ -3258,7 +3329,7 @@ ERF::InitData_post ()
     // The hydrology acts on the two-stream force-restore state, which a land-surface model
     // that supplies the surface temperature (SLM, Noah-MP) leaves unused: stop here rather
     // than in the first step (TwoStreamRadiation::advance stops there too).
-    if (solverChoice.rad_type == RadiationType::TwoStream &&
+    if (solverChoice.radChoice.seb_radiation_selected() &&
         solverChoice.radChoice.seb_hydrology_enabled() &&
         (solverChoice.lsm_type == LandSurfaceType::SLM ||
          solverChoice.lsm_type == LandSurfaceType::NOAHMP)) {

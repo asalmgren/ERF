@@ -32,6 +32,14 @@ void make_buoyancy (int level,
                     const eb_& ebfact,
                     const int anelastic);
 
+void fill_pressure_from_eos (const amrex::MultiFab& cons,
+                             amrex::MultiFab& p,
+                             int ngrow,
+                             bool use_moisture,
+                             int domain_klo,
+                             bool heavy_gas = false,
+                             amrex::Real RgoRv = amrex::Real(0));
+
 void make_gradp_pert (int level,
                       const SolverChoice& solverChoice,
                       const amrex::Geometry& geom,

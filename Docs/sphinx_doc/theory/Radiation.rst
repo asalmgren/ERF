@@ -912,8 +912,9 @@ read under ``erf.radiation.``; RRTMGP keys are written in full.
      - Direct and diffuse broadband albedo, and emissivity
      - Direct and diffuse albedo in the visible and near-infrared bands, and surface emissivity
        (from the land-surface model or surface layer when present, else 0.98)
-     - No visible / near-infrared split. The two-stream model forces Noah-MP with broadband
-       fluxes but cannot force SLM (see `Radiative Forcing of a Land-Surface Model`_).
+     - The two-stream model forces Noah-MP with broadband fluxes. For SLM, it partitions
+       direct and diffuse shortwave into approximate visible and near-infrared components
+       (see `Radiative Forcing of a Land-Surface Model`_).
    * - Top of the domain
      - Taken as the top of the atmosphere: no downward longwave, full solar beam
      - Same: no layer is added above the domain top
@@ -1028,7 +1029,7 @@ soil type :math:`\beta` is the soil-water factor
 
 with the wilting point and field capacity ``seb_soil_moisture_wilt`` and ``seb_soil_moisture_fc``.
 ``erf.radiation.seb_soil_type`` takes both from Noah-MP's soil table for that category (WLTSMC
-and REFSMC of the STAS dataset; ``Source/Radiation/TwoStream/ERF_NoahMPSoilTable.H`` copies the
+and REFSMC of the STAS dataset; ``Source/LandSurfaceModel/ForceRestore/ERF_NoahMPSoilTable.H`` copies the
 table and a CTest checks the copy against ``Submodules/Noah-MP/parameters/NoahmpTable.TBL``).
 
 With a soil type, the surface mixing ratio comes instead from two source fluxes, each through
@@ -1150,6 +1151,75 @@ and :math:`G` is the ground heat flux conducted into the soil.
 When the Simplified SEB prognostic mode is enabled (``seb_prognostic_enable = true``), the surface
 temperature and moisture are evolved forward in time using a force-restore formulation
 (Tremback and Kessler, 1985; cf. Bhumralkar, 1974).
+
+The balance has its own class, ``ForceRestoreLand`` in ``Source/LandSurfaceModel/ForceRestore``.
+It holds the skin and soil state, the hydrology and snow layers, the diagnostics and the
+checkpoint, and applies the surface maps. The two-stream model supplies the radiative forcing at the
+ground and reads the skin, albedo and emissivity back for its sweep. The input keys keep the
+``erf.radiation.seb_`` prefix and the checkpoint files keep their ``TwoStream_`` names, so
+existing input files and checkpoints work unchanged.
+
+.. _sec:RRTMGPForceRestoreGround:
+
+RRTMGP as the radiation of the ground
+--------------------------------------
+
+With ``erf.radiation_model = RRTMGP`` and ``erf.radiation.seb_enable`` (or
+``seb_diagnostic_enable`` or ``seb_prognostic_enable``), RRTMGP drives the same balance
+(``ForceRestoreRRTMGP`` in ``Source/LandSurfaceModel/ForceRestore``). Either RRTMGP backend
+works; the AMReX backend (``erf.rrtmgp_backend = amrex``) needs only netCDF. Any one of the
+three switches makes the ground RRTMGP's lower boundary, so the ground must take RRTMGP's
+fluxes: ``erf.radiation.seb_use_radiation_fluxes = false`` stops the run.
+
+RRTMGP runs every ``erf.rad_freq_in_steps`` steps. At each call the ground keeps the
+shortwave and longwave that reach it, :math:`SW_{\downarrow}` and :math:`LW_{\downarrow}`
+[W/m²]. Before the dycore of every step it forms its net radiation from them:
+
+.. math::
+
+   F_{\text{sw,net}} = (1 - \alpha)\, SW_{\downarrow}, \qquad
+   F_{\text{lw,net}} = LW_{\downarrow} - \left[\varepsilon \sigma T_s^4 + (1 - \varepsilon) LW_{\downarrow}\right]
+                     = \varepsilon \left( LW_{\downarrow} - \sigma T_s^4 \right),
+
+where :math:`\alpha` is the ground's albedo (``erf.radiation.surface_albedo_sw``, with snow
+when ``seb_snow_enable`` is on), :math:`\varepsilon` its emissivity
+(``erf.radiation.surface_emissivity_lw``), :math:`\sigma` the Stefan-Boltzmann constant and
+:math:`T_s` its skin temperature at the start of the step. After the dycore the ground takes
+the surface layer's sensible and latent heat fluxes of that step (as with the two-stream model),
+then forms the residual and takes its step.
+
+**Why hold the down fluxes.** Between two RRTMGP calls the skin keeps changing. The down
+fluxes depend mostly on the air above, so they are held; the emitted longwave depends on the
+skin, so it is recomputed at every step.
+
+**What RRTMGP sees.** The ground is RRTMGP's lower boundary: its skin, its emissivity, and its
+albedo for the direct and diffuse light of both bands. At an RRTMGP call, on land columns, the
+net fluxes above are RRTMGP's own net fluxes at the ground. (Over water, where the land mask is
+0, RRTMGP keeps its own surface values and the ground does not step.) The shortwave agrees to rounding. The longwave agrees
+to the accuracy of RRTMGP's band-integrated Planck source.
+
+The held fluxes are written to the checkpoint (``RRTMGP_Land_Down``), so a restart between two
+RRTMGP calls continues the run unchanged. A level whose held values are not set asks RRTMGP
+for a call at its next step, and its ground waits for that call. This applies to a level that
+is new or was regridded, and to a checkpoint without the file.
+
+Limits with RRTMGP:
+
+- No land-surface, urban or surface model, and no topographic correction
+  (``erf.topo_shading``, ``erf.slope_rad``) with the ground.
+- ``erf.radiation.surface_albedo_sw_diffuse`` is refused: RRTMGP's shortwave at the ground
+  is not split into the direct beam and the diffuse light here, so the ground takes one albedo.
+- The file inputs of the balance (``seb_init_skin_from_file``, ``seb_init_t_deep_from_file``,
+  ``seb_init_soil_moisture_from_file``, ``seb_albedo_from_file``, ``seb_emissivity_from_file``,
+  ``seb_soil_type_from_file``, ``seb_vegetation_type_from_file``) still need the two-stream model.
+- A nest that takes its radiation from its parent runs no ground balance.
+- ``erf.rad_cons_lat`` (in [-90, 90]) is the site latitude for the ground as for RRTMGP; with
+  ``seb_vegetation_type`` the table leaf-area index is shifted half a year south of the equator.
+- With ``seb_diagnostic_enable``, a line per level and step gives the residual and the skin
+  (``RRTMGP ground balance:``); ``erf.radiation.diag_stdout_enable = false`` turns it off.
+
+The 2D outputs ``seb_sw_down`` and ``seb_lw_down`` give the held down fluxes. They are -999 with
+another radiation model and before a level's first RRTMGP call.
 
 Surface Temperature Evolution
 ------------------------------
@@ -1638,9 +1708,15 @@ land model's checkpointed data, and a restarted run refills them before its firs
 Until a sweep has run on a level the stored fields hold the land model's undefined sentinel
 rather than zero, so a copy made before one is caught by Noah-MP's missing-input check
 instead of being taken as a dark, 0 K sky.
-The two-stream model is broadband, so the visible / near-infrared direct / diffuse split that
-RRTMGP also provides is not written; Noah-MP does not read it. SLM does, so the two-stream model
-does not feed SLM.
+With ``erf.land_surface_model = SLM``, the sweep also retains the direct beam at the
+surface. Downwelling shortwave minus that beam is diffuse shortwave; both are partitioned
+into visible and near-infrared using ``erf.radiation.sw_visible_fraction`` (default 0.5).
+The four components sum to the sweep's total downwelling shortwave, up to rounding. This
+is a gray-model spectral approximation: TwoStream does not solve distinct visible and
+near-infrared atmospheric bands. SLM receives these four fields, downwelling longwave,
+and the sweep's cosine zenith every step. It returns skin temperature and emissivity, and
+its visible/near-infrared direct and diffuse albedos are combined with the same fraction
+for the gray sweep. Invalid surface values fall back to the radiation defaults.
 
 In the other direction the sweep reads Noah-MP's surface: its broadband ``albedo``
 (reflected over incident shortwave, so the shortwave the sweep reflects at the ground is the
@@ -1663,9 +1739,12 @@ On a refined run every level hands its own Noah-MP its forcing. A level whose bo
 domain in z writes the fluxes of its own sweep. A nested patch, which does not sweep, takes
 its parent's, interpolated (piecewise constant) with the rest of its radiation fields. A
 finer level runs Noah-MP on that forcing only if it has a land setup file of its own; otherwise
-it takes its land state from level 0 (see :doc:`../CouplingToNoahMP`). Without a land model, or with SLM, the two-stream model
-stores nothing extra and its results are unchanged. The case
-``Exec/RegTests/NoahMP_Ideal/inputs_noahmp_twostream`` exercises the coupling.
+it takes its land state from level 0 (see :doc:`../CouplingToNoahMP`). SLM's four
+shortwave fields and longwave/cosine fields follow the same interpolation path on a
+shallow fine patch, including its first step after delayed creation. Without a land
+model, the two-stream model stores nothing extra. The case
+``Exec/RegTests/NoahMP_Ideal/inputs_noahmp_twostream`` exercises the Noah-MP
+coupling, and the short ``TwoStream_SLM`` CTest exercises the SLM coupling.
 
 .. _sec:ForceRestoreVsSLMNoahMP:
 
@@ -1741,8 +1820,8 @@ keys are written in full.
      - Broadband. The two-stream fluxes enter only with ``seb_use_radiation_fluxes = true``;
        otherwise ``seb_sw_flux_default`` and ``seb_lw_flux_default`` (both 0). Broadband
        albedo and emissivity.
-     - Visible and near-infrared, direct and diffuse, from RRTMGP only, or from
-       ``slm.rad_input_file``. The two-stream model does not feed SLM.
+     - Visible and near-infrared, direct and diffuse, from RRTMGP,
+       ``slm.rad_input_file``, or the two-stream model's gray-band partition.
      - ``SWDOWN``, ``GLW`` and ``COSZEN`` from RRTMGP or the two-stream model.
      - With the defaults the force-restore balance gets no radiation. SLM run without RRTMGP or
        a radiation file gets zero radiation and no warning.

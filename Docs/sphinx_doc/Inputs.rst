@@ -5800,6 +5800,16 @@ Notes
 - When orbital parameters are negative, values are computed from the orbital year.  Each of
   ``erf.rad_orbital_eccentricity``, ``erf.rad_orbital_obliquity`` and ``erf.rad_orbital_mvelp``
   is honored independently, so specifying one does not change how the others are obtained.
+- With ``erf.radiation.seb_enable`` (or ``seb_diagnostic_enable`` or ``seb_prognostic_enable``),
+  RRTMGP drives the force-restore ground (:ref:`sec:RRTMGPForceRestoreGround`), and the ground is
+  RRTMGP's lower boundary; ``erf.radiation.seb_use_radiation_fluxes`` must then be true. The
+  ground reads the ``erf.radiation.seb_*`` inputs, ``erf.rad_t_sfc`` as its starting skin,
+  ``erf.rad_cons_lat`` (in [-90, 90]),
+  ``erf.radiation.surface_albedo_sw`` (in [0, 1], default 0.3) and
+  ``erf.radiation.surface_emissivity_lw`` (in [0, 1], default 0.99); a value outside its range
+  stops the run. ``erf.radiation.surface_albedo_sw_diffuse``, a land-surface, urban or surface
+  model, and the topographic correction stop the run with the ground. The ground holds the
+  down fluxes between RRTMGP calls and forms its net radiation at every step.
 
 The lookup data may be downloaded as a package from `here <https://doi.org/10.22002/ppv8a-4q131>`_.
 The k-distribution files are also shipped with the RRTMGP submodule in
@@ -6106,6 +6116,9 @@ atmospheric cell), ``start_datetime`` and the
 +----------------------------------------------------+------------------------------------------------------------+--------------------+------------------+
 | **erf.radiation.lw_enabled**                       | Enable longwave (thermal) radiation computation            | Boolean            | true             |
 +----------------------------------------------------+------------------------------------------------------------+--------------------+------------------+
+| **erf.radiation.sw_visible_fraction**              | Assumed visible fraction of gray shortwave, for SLM's      | Real in [0, 1]     | 0.5              |
+|                                                    | VIS/NIR forcing and broadband surface albedo               |                    |                  |
++----------------------------------------------------+------------------------------------------------------------+--------------------+------------------+
 | **erf.radiation.tau_per_layer**                    | Shortwave optical depth per layer                          | Real >= 0          | 0.05             |
 |                                                    | (Beer-Lambert direct beam); uniform for all layers         |                    |                  |
 +----------------------------------------------------+------------------------------------------------------------+--------------------+------------------+
@@ -6228,7 +6241,8 @@ atmospheric cell), ``start_datetime`` and the
 | **erf.radiation.seb_enable**                       | Master switch for SEB infrastructure                       | Boolean            | false            |
 +----------------------------------------------------+------------------------------------------------------------+--------------------+------------------+
 | **erf.radiation.seb_use_radiation_fluxes**         | Take the SEB net surface SW and LW fluxes from the         | Boolean            | false            |
-|                                                    | two-stream sweep where the LSM does not supply them        |                    |                  |
+|                                                    | two-stream sweep where the LSM does not supply them, or    |                    |                  |
+|                                                    | from RRTMGP's held down fluxes; must be true with RRTMGP   |                    |                  |
 +----------------------------------------------------+------------------------------------------------------------+--------------------+------------------+
 | **erf.radiation.seb_turbulent_flux_source**        | Source of the SEB sensible (H) and latent (LE) heat        | surface_layer,     | surface_layer    |
 |                                                    | fluxes where no land-surface model supplies them:          | defaults           |                  |
